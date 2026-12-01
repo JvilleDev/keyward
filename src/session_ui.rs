@@ -1,6 +1,6 @@
 use gpui::{
-    AppContext, Context, Div, Focusable, FontWeight, ScrollHandle, Window, div, prelude::*, px,
-    rgb, svg,
+    AppContext, Context, Div, Focusable, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
+    ScrollHandle, Window, div, prelude::*, px, rgb, svg,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -9,9 +9,11 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use crate::{
+    context_menu::Entry,
     host_trust::TrustStore,
     hosts::{Host, HostAuth},
     icons,
+    menus::Action,
     motion::{Activate, MotionFrame, Palette},
     ssh::{self, Auth, Event, Password, Target},
     terminal::Terminal,
@@ -196,6 +198,156 @@ impl Workspace {
             detect_system: host.os.is_none(),
         };
         Ok(Login { host, target })
+    }
+
+    fn open_session_menu(
+        &mut self,
+        id: u64,
+        on_tab: bool,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.ssh.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let ended = matches!(tab.status, SessionStatus::Ended(_));
+        let others = self.ssh.tabs.len() > 1;
+        let mut entries = Vec::new();
+        if !on_tab {
+            let terminal = tab.terminal.read(cx);
+            let connected = matches!(tab.status, SessionStatus::Connected);
+            let clipboard = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|text| !text.is_empty());
+            entries.extend([
+                Entry::action("Copiar", Action::CopySelection(id))
+                    .shortcut("⌘C")
+                    .enabled(terminal.selected_text().is_some()),
+                Entry::action("Pegar", Action::Paste(id))
+                    .shortcut("⌘V")
+                    .enabled(connected && clipboard),
+                Entry::action("Seleccionar todo", Action::SelectAll(id))
+                    .shortcut("⌘A")
+                    .enabled(tab.opened_shell),
+                Entry::Separator,
+                Entry::action("Limpiar historial", Action::ClearHistory(id))
+                    .enabled(tab.opened_shell),
+                Entry::Separator,
+            ]);
+        }
+        entries.extend([
+            Entry::action("Duplicar sesión", Action::DuplicateSession(id)),
+            Entry::action("Reconectar", Action::RetrySession(id)).enabled(ended),
+            Entry::action(
+                "Copiar dirección",
+                Action::CopyText(tab.host.hostname.clone()),
+            ),
+            Entry::Separator,
+            Entry::action("Cerrar sesión", Action::CloseSession(id)),
+            Entry::action("Cerrar las demás", Action::CloseOtherSessions(id)).enabled(others),
+        ]);
+        self.open_menu(at, entries, window, cx);
+    }
+
+    /// Runs a terminal command from the menu and returns the keyboard to the terminal.
+    fn with_terminal(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        command: impl FnOnce(&mut Terminal, &mut Context<Terminal>),
+    ) {
+        if let Some(tab) = self.ssh.tabs.iter().find(|tab| tab.id == id) {
+            let terminal = tab.terminal.clone();
+            terminal.update(cx, command);
+            terminal.read(cx).focus_handle(cx).focus(window);
+        }
+    }
+
+    pub(crate) fn copy_from_session(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_terminal(id, window, cx, Terminal::copy_selection);
+    }
+
+    pub(crate) fn paste_into_session(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_terminal(id, window, cx, Terminal::paste_clipboard);
+    }
+
+    pub(crate) fn select_all_in_session(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_terminal(id, window, cx, Terminal::select_all);
+    }
+
+    pub(crate) fn clear_session_history(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_terminal(id, window, cx, Terminal::clear_history);
+    }
+
+    /// Opens another tab with the host's current settings.
+    pub(crate) fn duplicate_session(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.ssh.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let host_id = tab.host.id;
+        if self.hosts.iter().any(|host| host.id == host_id) {
+            self.selected = Some(host_id);
+            self.open_connection(window, cx);
+        } else {
+            self.retry_error(id, "El host fue eliminado.".into(), cx);
+        }
+    }
+
+    pub(crate) fn retry_session_tab(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session(id, window, cx);
+        self.retry_session(id, window, cx);
+    }
+
+    pub(crate) fn close_other_sessions(
+        &mut self,
+        keep: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session(keep, window, cx);
+        let others: Vec<_> = self
+            .ssh
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .filter(|&id| id != keep)
+            .collect();
+        for id in others {
+            self.close_session(id, window, cx);
+        }
     }
 
     fn retry_session(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -418,7 +570,7 @@ impl Workspace {
         });
     }
 
-    fn close_session(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_session(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(position) = self.ssh.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
@@ -502,6 +654,12 @@ impl Workspace {
                     .border_color(rgb(if selected { 0xd3d7df } else { CHROME }))
                     .bg(rgb(fill))
                     .pr_1()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.open_session_menu(id, true, event.position, window, cx)
+                        }),
+                    )
                     .child(
                         motion
                             .surface(
@@ -812,6 +970,19 @@ impl Workspace {
                     ),
             );
         }
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_session_menu(id, false, event.position, window, cx)
+                }),
+            )
+            .child(body);
         pane.child(body).child(footer)
     }
 }

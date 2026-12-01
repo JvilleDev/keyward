@@ -20,6 +20,12 @@ Keyward consulta `~/.ssh/known_hosts` en modo de solo lectura y guarda localment
 
 Tras el primer acceso correcto (por terminal o desde el monitor), Keyward ejecuta `uname -s && cat /etc/os-release || ver` en un canal aparte para mostrar el icono y el color del sistema. Se vuelve a detectar si cambias la dirección o el puerto.
 
+## Menú contextual
+
+Con el clic derecho (o ⌃ clic) tienes las acciones de cada elemento: en **Hosts**, conectar, editar, duplicar, asignar grupo, copiar y eliminar; en los grupos y tarjetas de **Monitor**, sus propias acciones; en **Sesiones**, copiar, pegar, seleccionar todo, limpiar el historial y gestionar pestañas. Se maneja también con las flechas, Intro y Escape.
+
+En la terminal puedes seleccionar arrastrando, con doble clic (palabra) o triple clic (línea), y usar ⌘C, ⌘V y ⌘A.
+
 ## Monitor
 
 La pantalla **Monitor** muestra CPU, memoria, swap, discos, carga, red y tiempo encendido de todos los hosts Linux, sin instalar nada en ellos. Solo consulta mientras está abierta: mantiene una conexión por host y lee cada 10 segundos.

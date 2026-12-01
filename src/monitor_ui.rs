@@ -1,14 +1,18 @@
 //! Live overview of every host. Polling only runs while this screen is open.
 use std::collections::HashMap;
 
-use gpui::{Context, Div, FontWeight, Window, div, prelude::*, px, relative, rgb};
+use gpui::{
+    Context, Div, FontWeight, MouseButton, MouseDownEvent, Window, div, prelude::*, px, relative,
+    rgb,
+};
 
 use crate::{
     hosts::{Host, HostAuth},
+    menus::Action,
     monitor::{self, Metrics, Update},
     motion::{Activate, MotionFrame, Palette},
     ui::{Button, LINE, MUTED, button, host_tile, text},
-    workspace::{View, Workspace},
+    workspace::Workspace,
 };
 
 const GOOD: u32 = 0x278061;
@@ -104,7 +108,13 @@ impl Workspace {
         cx.notify();
     }
 
-    fn retry_monitor(&mut self, id: i64, cx: &mut Context<Self>) {
+    /// The latest reading of a host as plain text, for the clipboard.
+    pub(crate) fn monitor_summary(&self, host: &Host) -> Option<String> {
+        let metrics = self.monitor.hosts.get(&host.id)?.metrics.as_ref()?;
+        Some(summary(&host.name, &host.hostname, metrics))
+    }
+
+    pub(crate) fn retry_monitor(&mut self, id: i64, cx: &mut Context<Self>) {
         if let Some(host) = self.hosts.iter().find(|host| host.id == id).cloned() {
             self.monitor_host(host, cx);
         }
@@ -135,15 +145,6 @@ impl Workspace {
             }
         }
         cx.notify();
-    }
-
-    fn configure_host(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_view(View::Hosts, cx);
-        self.group = None;
-        self.search
-            .update(cx, |search, cx| search.set_value("", cx));
-        self.select_host(id, cx);
-        self.edit_host(window, cx);
     }
 
     pub(crate) fn render_monitor(
@@ -268,6 +269,12 @@ impl Workspace {
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(0xffffff))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_monitor_menu(id, event.position, window, cx)
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -332,12 +339,48 @@ impl Workspace {
                     window,
                     cx,
                 )
-                .on_activate(
-                    cx.listener(move |this, _, window, cx| this.configure_host(id, window, cx)),
-                ),
+                .on_activate(cx.listener(move |this, _, window, cx| {
+                    this.perform(Action::EditHost(id), window, cx)
+                })),
             ),
         }
     }
+}
+
+fn summary(name: &str, hostname: &str, metrics: &Metrics) -> String {
+    let mut lines = vec![format!("{name} ({hostname})")];
+    if let Some(cpu) = metrics.cpu {
+        lines.push(format!(
+            "CPU: {} de {} núcleos",
+            percent(cpu),
+            metrics.cores
+        ));
+    }
+    lines.push(format!(
+        "RAM: {} / {}",
+        size(metrics.memory.used),
+        size(metrics.memory.total)
+    ));
+    if metrics.swap.total > 0 {
+        lines.push(format!(
+            "Swap: {} / {}",
+            size(metrics.swap.used),
+            size(metrics.swap.total)
+        ));
+    }
+    for disk in &metrics.disks {
+        lines.push(format!(
+            "Disco {}: {} / {} ({})",
+            disk.mount,
+            size(disk.used),
+            size(disk.total),
+            percent(disk.fraction())
+        ));
+    }
+    let [one, five, fifteen] = metrics.load;
+    lines.push(format!("Carga: {one:.2} {five:.2} {fifteen:.2}"));
+    lines.push(format!("Encendido hace {}", duration(metrics.uptime)));
+    lines.join("\n")
 }
 
 fn card_action(

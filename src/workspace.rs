@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use crate::{
+    context_menu::ContextMenu,
     group_ui::GroupEditor,
     host_trust::TrustStore,
     hosts::{Host, HostAuth, HostStore},
@@ -76,6 +77,7 @@ pub(crate) struct Workspace {
     /// Group currently open in the inventory.
     pub(crate) group: Option<String>,
     pub(crate) group_editor: Option<GroupEditor>,
+    pub(crate) menu: Option<ContextMenu>,
     pub(crate) monitor: Monitor,
     pub(crate) identities: Vec<Identity>,
     pub(crate) identity_editor: Option<IdentityEditor>,
@@ -96,9 +98,13 @@ pub(crate) struct Workspace {
 pub(crate) enum Change {
     Save(Host),
     Delete(i64),
+    /// A host saved only to move it between groups; the screen stays where it is.
+    Assign(Host),
     SaveGroup {
         original: Option<String>,
         name: String,
+        /// Host to move into the group once it exists.
+        assign: Option<i64>,
     },
     DeleteGroup(String),
 }
@@ -126,6 +132,7 @@ impl Workspace {
             groups,
             group: None,
             group_editor: None,
+            menu: None,
             monitor: Monitor::default(),
             identities,
             identity_editor: None,
@@ -148,6 +155,7 @@ impl Workspace {
         crate::text_field::bind_keys(cx);
         crate::motion::bind_keys(cx);
         crate::terminal::bind_keys(cx);
+        crate::context_menu::bind_keys(cx);
         WindowChrome::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-n", NewHost, None),
@@ -418,6 +426,7 @@ impl Workspace {
     }
 
     pub(crate) fn dismiss_editor(&mut self) {
+        self.menu = None;
         self.editor = None;
         self.group_editor = None;
         self.identity_editor = None;
@@ -586,12 +595,7 @@ impl Workspace {
                     Ok(Change::Save(host)) => {
                         this.dismiss_editor();
                         this.selected = Some(host.id);
-                        if let Some(group) = &host.group
-                            && !this.groups.contains(group)
-                        {
-                            this.groups.push(group.clone());
-                            this.sort_groups();
-                        }
+                        this.include_group(host.group.as_deref());
                         // Follow the host if it left the open group.
                         if this.group.is_some() {
                             this.group = host.group.clone();
@@ -613,7 +617,32 @@ impl Workspace {
                         this.reconcile_selection(cx);
                         this.message = Some("Host eliminado".into());
                     }
-                    Ok(Change::SaveGroup { original, name }) => {
+                    Ok(Change::Assign(host)) => {
+                        this.include_group(host.group.as_deref());
+                        // An editor opened meanwhile would save the old group back.
+                        if this
+                            .editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.id == Some(host.id))
+                        {
+                            this.dismiss_editor();
+                        }
+                        this.message = Some(match &host.group {
+                            Some(group) => format!("Host movido a {group}"),
+                            None => "Host sin grupo".into(),
+                        });
+                        if let Some(existing) =
+                            this.hosts.iter_mut().find(|item| item.id == host.id)
+                        {
+                            *existing = host;
+                        }
+                        this.reconcile_selection(cx);
+                    }
+                    Ok(Change::SaveGroup {
+                        original,
+                        name,
+                        assign,
+                    }) => {
                         this.dismiss_editor();
                         if let Some(original) = &original {
                             this.groups.retain(|group| group != original);
@@ -626,10 +655,13 @@ impl Workspace {
                         this.groups.push(name.clone());
                         this.sort_groups();
                         if original.is_some() && this.group == original {
-                            this.group = Some(name);
+                            this.group = Some(name.clone());
                         }
                         this.reconcile_selection(cx);
                         this.message = Some("Grupo guardado".into());
+                        if let Some(id) = assign {
+                            this.assign_group(id, Some(name), cx);
+                        }
                     }
                     Ok(Change::DeleteGroup(name)) => {
                         this.dismiss_editor();
@@ -651,6 +683,15 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    fn include_group(&mut self, group: Option<&str>) {
+        if let Some(group) = group
+            && !self.groups.iter().any(|name| name == group)
+        {
+            self.groups.push(group.to_owned());
+            self.sort_groups();
+        }
     }
 
     fn sort_groups(&mut self) {
@@ -736,9 +777,21 @@ impl Change {
                 store.delete(id).map_err(storage_error)?;
                 Ok(Self::Delete(id))
             }
-            Self::SaveGroup { original, name } => {
+            Self::Assign(mut host) => {
+                store.save_host(&mut host).map_err(storage_error)?;
+                Ok(Self::Assign(host))
+            }
+            Self::SaveGroup {
+                original,
+                name,
+                assign,
+            } => {
                 store.save_group(original.as_deref(), &name)?;
-                Ok(Self::SaveGroup { original, name })
+                Ok(Self::SaveGroup {
+                    original,
+                    name,
+                    assign,
+                })
             }
             Self::DeleteGroup(name) => {
                 store.delete_group(&name).map_err(storage_error)?;

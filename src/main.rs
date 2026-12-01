@@ -1,10 +1,12 @@
 mod branding;
+mod context_menu;
 mod group_ui;
 mod host_trust;
 mod hosts;
 mod icons;
 mod identities;
 mod identity_ui;
+mod menus;
 mod monitor;
 mod monitor_ui;
 mod motion;

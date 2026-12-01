@@ -6,14 +6,17 @@ use alacritty_terminal::{
     Term,
     event::{Event, EventListener},
     grid::{Dimensions, Scroll},
+    index::{Column, Line, Point as GridPoint, Side},
+    selection::{Selection, SelectionType},
     term::{Config, TermMode, cell::Flags},
     vte::ansi::{Color, NamedColor, Processor},
 };
 use gpui::{
-    App, Bounds, ContentMask, Context, Element, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window, actions, div, fill, point,
-    prelude::*, px, relative, rgb, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, Element, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine,
+    SharedString, Style, TextRun, UTF16Selection, Window, actions, div, fill, point, prelude::*,
+    px, relative, rgb, size,
 };
 use tokio::sync::mpsc::Sender;
 
@@ -21,12 +24,18 @@ const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 20.;
 const BACKGROUND: u32 = 0x15171c;
 const FOREGROUND: u32 = 0xd7dce5;
+const SELECTION: u32 = 0x3d527a;
 
-actions!(keyward_terminal, [Paste, Tab, ReverseTab, Escape]);
+actions!(
+    keyward_terminal,
+    [Copy, Paste, SelectAll, Tab, ReverseTab, Escape]
+);
 
 pub(crate) fn bind_keys(cx: &mut App) {
     let context = Some("KeywardTerminal");
     cx.bind_keys([
+        KeyBinding::new("cmd-c", Copy, context),
+        KeyBinding::new("cmd-a", SelectAll, context),
         KeyBinding::new("cmd-v", Paste, context),
         KeyBinding::new("tab", Tab, context),
         KeyBinding::new("shift-tab", ReverseTab, context),
@@ -69,7 +78,47 @@ pub(crate) struct Terminal {
     size: TerminalSize,
     marked: String,
     bounds: Option<Bounds<Pixels>>,
+    cell_width: Pixels,
+    /// A drag that started on the terminal is in progress.
+    selecting: bool,
     scroll_remainder: f32,
+}
+
+/// The cell under a pointer position, clamped to the viewport.
+fn cell_at(
+    position: Point<Pixels>,
+    origin: Point<Pixels>,
+    cell_width: Pixels,
+    size: TerminalSize,
+    display_offset: usize,
+) -> (GridPoint, Side) {
+    let x = (f32::from(position.x - origin.x) / f32::from(cell_width).max(1.)).max(0.);
+    let y = (f32::from(position.y - origin.y) / LINE_HEIGHT).max(0.);
+    let column = (x as usize).min(size.cols - 1);
+    let row = (y as usize).min(size.rows - 1);
+    // Past the last cell counts as its right half, so a drag includes it.
+    let side = if x - column as f32 >= 0.5 {
+        Side::Right
+    } else {
+        Side::Left
+    };
+    let line = Line(row as i32 - display_offset as i32);
+    (GridPoint::new(line, Column(column)), side)
+}
+
+fn select_everything<T>(term: &mut Term<T>) {
+    let start = GridPoint::new(term.topmost_line(), Column(0));
+    let end = GridPoint::new(term.bottommost_line(), term.last_column());
+    let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+    selection.update(end, Side::Right);
+    term.selection = Some(selection);
+}
+
+/// Trailing newlines are dropped so pasting the text into a shell does not run it.
+fn selection_text<T: EventListener>(term: &Term<T>) -> Option<String> {
+    let text = term.selection_to_string()?;
+    let text = text.trim_end_matches('\n');
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 impl Terminal {
@@ -86,6 +135,8 @@ impl Terminal {
             size,
             marked: String::new(),
             bounds: None,
+            cell_width: px(8.),
+            selecting: false,
             scroll_remainder: 0.,
         }
     }
@@ -99,12 +150,105 @@ impl Terminal {
         if bytes.is_empty() {
             return;
         }
+        self.term.selection = None;
         self.term.scroll_display(Scroll::Bottom);
         let _ = self.commands.try_send(Command::Input(bytes));
         cx.notify();
     }
 
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        selection_text(&self.term)
+    }
+
+    pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
+        select_everything(&mut self.term);
+        cx.notify();
+    }
+
+    /// Forgets the scrollback. The visible screen belongs to the remote program.
+    pub(crate) fn clear_history(&mut self, cx: &mut Context<Self>) {
+        self.term.selection = None;
+        self.term.scroll_display(Scroll::Bottom);
+        self.term.grid_mut().clear_history();
+        cx.notify();
+    }
+
+    fn pointer_cell(&self, position: Point<Pixels>) -> Option<(GridPoint, Side)> {
+        Some(cell_at(
+            position,
+            self.bounds?.origin,
+            self.cell_width,
+            self.size,
+            self.term.grid().display_offset(),
+        ))
+    }
+
+    fn start_selection(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus);
+        let Some((point, side)) = self.pointer_cell(event.position) else {
+            return;
+        };
+        match &mut self.term.selection {
+            Some(selection) if event.modifiers.shift => selection.update(point, side),
+            selection => {
+                let kind = match event.click_count {
+                    2 => SelectionType::Semantic,
+                    3 => SelectionType::Lines,
+                    _ => SelectionType::Simple,
+                };
+                *selection = Some(Selection::new(kind, point, side));
+            }
+        }
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn drag_selection(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_selection(cx);
+            return;
+        }
+        // Dragging past an edge scrolls through the history.
+        if let Some(bounds) = self.bounds {
+            if event.position.y < bounds.top() {
+                self.term.scroll_display(Scroll::Delta(1));
+            } else if event.position.y > bounds.bottom() {
+                self.term.scroll_display(Scroll::Delta(-1));
+            }
+        }
+        if let Some((point, side)) = self.pointer_cell(event.position)
+            && let Some(selection) = &mut self.term.selection
+        {
+            selection.update(point, side);
+            cx.notify();
+        }
+    }
+
+    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        self.selecting = false;
+        if self
+            .term
+            .selection
+            .as_ref()
+            .is_some_and(Selection::is_empty)
+        {
+            self.term.selection = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
             let text = if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
@@ -250,15 +394,11 @@ impl Render for Terminal {
             .line_height(px(LINE_HEIGHT))
             .key_context("KeywardTerminal")
             .track_focus(&self.focus)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    window.focus(&this.focus);
-                    cx.notify();
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::start_selection))
             .on_key_down(cx.listener(Self::key_down))
-            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy_selection(cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste_clipboard(cx)))
             .on_action(cx.listener(|this, _: &Tab, _, cx| this.input(vec![b'\t'], cx)))
             .on_action(
                 cx.listener(|this, _: &ReverseTab, _, cx| this.input(b"\x1b[Z".to_vec(), cx)),
@@ -387,6 +527,7 @@ impl Element for TerminalElement {
         let rows = ((bounds.size.height / px(LINE_HEIGHT)).floor() as usize).clamp(1, 500);
         self.terminal.update(cx, |terminal, _| {
             terminal.bounds = Some(bounds);
+            terminal.cell_width = cell_width;
             if terminal.size.cols != cols || terminal.size.rows != rows {
                 terminal.size = TerminalSize { cols, rows };
                 terminal.term.resize(terminal.size);
@@ -451,6 +592,7 @@ impl Element for TerminalElement {
                     background: attrs.1,
                 });
             };
+        let selection = content.selection;
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + content.display_offset as i32;
             if row < 0 || row >= rows as i32 {
@@ -470,6 +612,9 @@ impl Element for TerminalElement {
             }
             if cell.flags.contains(Flags::HIDDEN) {
                 fg = bg;
+            }
+            if selection.is_some_and(|selection| selection.contains(indexed.point)) {
+                bg = SELECTION;
             }
             let next = (fg, bg, cell.flags);
             let column = indexed.point.column.0;
@@ -511,6 +656,21 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) {
         let focus = self.terminal.read(cx).focus.clone();
+        // Window-level listeners follow a drag that leaves the terminal.
+        if self.terminal.read(cx).selecting {
+            let terminal = self.terminal.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble {
+                    terminal.update(cx, |terminal, cx| terminal.drag_selection(event, cx));
+                }
+            });
+            let terminal = self.terminal.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                    terminal.update(cx, |terminal, cx| terminal.finish_selection(cx));
+                }
+            });
+        }
         window.handle_input(
             &focus,
             ElementInputHandler::new(bounds, self.terminal.clone()),
@@ -545,5 +705,58 @@ impl Element for TerminalElement {
                 ));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terminal(output: &[u8]) -> Term<TerminalEvents> {
+        let (commands, _) = tokio::sync::mpsc::channel(1);
+        let size = TerminalSize { cols: 20, rows: 3 };
+        let mut term = Term::new(Config::default(), &size, TerminalEvents(commands));
+        Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new()
+            .advance(&mut term, output);
+        term
+    }
+
+    #[test]
+    fn selects_all_output_including_history_without_a_trailing_newline() {
+        let mut term = terminal(b"uno\r\ndos\r\ntres\r\ncuatro\r\n");
+        assert_eq!(selection_text(&term), None);
+        select_everything(&mut term);
+        assert_eq!(
+            selection_text(&term).as_deref(),
+            Some("uno\ndos\ntres\ncuatro")
+        );
+        term.grid_mut().clear_history();
+        select_everything(&mut term);
+        assert_eq!(selection_text(&term).as_deref(), Some("tres\ncuatro"));
+    }
+
+    #[test]
+    fn maps_the_pointer_to_cells_and_selects_a_dragged_range() {
+        let size = TerminalSize { cols: 20, rows: 3 };
+        let origin = point(px(10.), px(10.));
+        let at =
+            |x: f32, y: f32, offset| cell_at(point(px(x), px(y)), origin, px(8.), size, offset);
+        assert_eq!(
+            at(0., 0., 0),
+            (GridPoint::new(Line(0), Column(0)), Side::Left)
+        );
+        assert_eq!(
+            at(900., 900., 0),
+            (GridPoint::new(Line(2), Column(19)), Side::Right)
+        );
+        assert_eq!(at(11., 31., 2).0, GridPoint::new(Line(-1), Column(0)));
+
+        let mut term = terminal(b"hola mundo");
+        let (start, side) = at(10., 12., 0);
+        let mut selection = Selection::new(SelectionType::Simple, start, side);
+        let (end, side) = at(10. + 8. * 3.9, 12., 0);
+        selection.update(end, side);
+        term.selection = Some(selection);
+        assert_eq!(selection_text(&term).as_deref(), Some("hola"));
     }
 }

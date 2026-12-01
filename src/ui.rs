@@ -7,7 +7,10 @@ use crate::{
     window_chrome::WindowChrome,
     workspace::{Editor, Filter, HostMethod, View, Workspace},
 };
-use gpui::{Context, Div, FontWeight, Stateful, Window, div, prelude::*, px, rgb, svg};
+use gpui::{
+    Context, Div, FontWeight, MouseButton, MouseDownEvent, Stateful, Window, div, prelude::*, px,
+    rgb, svg,
+};
 
 const INK: u32 = 0x23252a;
 pub(crate) const MUTED: u32 = 0x626772;
@@ -244,13 +247,19 @@ impl Render for Workspace {
             let chrome = WindowChrome::render(Some((px(SIDEBAR_WIDTH), tabs)), &motion, window, cx);
             let sessions = self.render_sessions(&motion, window, cx);
             motion.finish(window);
-            return root.child(chrome).child(layout.child(sessions));
+            return root
+                .child(chrome)
+                .child(layout.child(sessions))
+                .children(self.render_menu(window, cx));
         }
         if self.view == View::Monitor {
             let chrome = WindowChrome::render(None, &motion, window, cx);
             let monitor = self.render_monitor(&motion, window, cx);
             motion.finish(window);
-            return root.child(chrome).child(layout.child(monitor));
+            return root
+                .child(chrome)
+                .child(layout.child(monitor))
+                .children(self.render_menu(window, cx));
         }
 
         let visible = self.visible_hosts(cx);
@@ -542,6 +551,12 @@ impl Render for Workspace {
                                 .on_activate(
                                     cx.listener(move |this, _, _, cx| this.select_host(id, cx)),
                                 )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                        this.open_host_menu(id, event.position, window, cx)
+                                    }),
+                                )
                                 .child(
                                     div()
                                         .flex_1()
@@ -594,6 +609,13 @@ impl Render for Workspace {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        // Rows and cards stop the event, so this covers the empty space.
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                this.open_inventory_menu(event.position, window, cx)
+                            }),
+                        )
                         .child(content),
                 );
             }
@@ -800,31 +822,21 @@ impl Render for Workspace {
                     .flex_col()
                     .gap_2()
                     .child(host_tile(host.os.as_deref(), true))
-                    .child(text(host.name.clone()).mt_2().text_size(px(21.)).font_weight(FontWeight::BOLD))
-                    .child(text(destination).truncate().font_family("Menlo").text_size(px(11.)).text_color(rgb(MUTED)))
-                    .child(text("Keyward").text_size(px(11.)).text_color(rgb(MUTED)))
-                    .child(button("connect-host", if host.auth.is_some() { "Conectar" } else { "Configurar acceso" }, Button::Primary, !self.saving, &motion, window, cx)
-                        .mt_3().gap_2()
-                        .child(glyph(icons::TERMINAL, 16., 0xffffff)).flex_row_reverse()
-                        .when(!self.saving, |button| button.on_activate(cx.listener(|this, _, window, cx| this.open_connection(window, cx)))))
                     .child(
-                        div().my_3().py_3().border_y_1().border_color(rgb(LINE)).flex().flex_col().gap_2()
-                            .child(field("Dirección", host.hostname.clone()))
-                            .child(field("Puerto", host.port.to_string()))
-                            .child(field("Usuario", username.unwrap_or("Predeterminado").to_owned()))
-                            .child(field("Autenticación", auth))
-                            .child(field("Grupo", host.group.clone().unwrap_or_else(|| "Sin grupo".into())))
-                            .child(field("Sistema", host.os.as_deref().and_then(system::lookup)
-                                .map_or("Se detecta al conectar", |system| system.label))),
+                        text(host.name.clone())
+                            .mt_2()
+                            .text_size(px(21.))
+                            .font_weight(FontWeight::BOLD),
                     )
                     .child(
-                        div().p_3().rounded_lg().border_1().border_color(rgb(0xe7e8eb)).bg(rgb(0xf0f1f4))
-                            .child(div().flex().items_center().gap_2()
-                                .child(glyph(icons::SHIELD, 16., MUTED))
-                                .child(text("Verificación del servidor").text_xs().font_weight(FontWeight::SEMIBOLD)))
-                            .child(text("Keyward comprueba la clave del servidor antes de enviar tus credenciales.")
-                                .mt_2().text_size(px(11.)).text_color(rgb(MUTED))),
-                    );
+                        text(destination)
+                            .truncate()
+                            .font_family("Menlo")
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED)),
+                    )
+                    .child(text("Keyward").text_size(px(11.)).text_color(rgb(MUTED)));
+                // Near the top so it is in view when asked from the context menu.
                 if self.confirm_delete {
                     body =
                         body.child(text("¿Eliminar este host de Keyward?").mt_3().text_sm())
@@ -875,7 +887,31 @@ impl Render for Workspace {
                                         ),
                                     ),
                             );
-                } else {
+                }
+                body = body
+                    .child(button("connect-host", if host.auth.is_some() { "Conectar" } else { "Configurar acceso" }, Button::Primary, !self.saving, &motion, window, cx)
+                        .mt_3().gap_2()
+                        .child(glyph(icons::TERMINAL, 16., 0xffffff)).flex_row_reverse()
+                        .when(!self.saving, |button| button.on_activate(cx.listener(|this, _, window, cx| this.open_connection(window, cx)))))
+                    .child(
+                        div().my_3().py_3().border_y_1().border_color(rgb(LINE)).flex().flex_col().gap_2()
+                            .child(field("Dirección", host.hostname.clone()))
+                            .child(field("Puerto", host.port.to_string()))
+                            .child(field("Usuario", username.unwrap_or("Predeterminado").to_owned()))
+                            .child(field("Autenticación", auth))
+                            .child(field("Grupo", host.group.clone().unwrap_or_else(|| "Sin grupo".into())))
+                            .child(field("Sistema", host.os.as_deref().and_then(system::lookup)
+                                .map_or("Se detecta al conectar", |system| system.label))),
+                    )
+                    .child(
+                        div().p_3().rounded_lg().border_1().border_color(rgb(0xe7e8eb)).bg(rgb(0xf0f1f4))
+                            .child(div().flex().items_center().gap_2()
+                                .child(glyph(icons::SHIELD, 16., MUTED))
+                                .child(text("Verificación del servidor").text_xs().font_weight(FontWeight::SEMIBOLD)))
+                            .child(text("Keyward comprueba la clave del servidor antes de enviar tus credenciales.")
+                                .mt_2().text_size(px(11.)).text_color(rgb(MUTED))),
+                    );
+                if !self.confirm_delete {
                     body = body.child(
                         motion
                             .surface(
@@ -926,7 +962,9 @@ impl Render for Workspace {
         }
         let chrome = WindowChrome::render(None, &motion, window, cx);
         motion.finish(window);
-        root.child(chrome).child(layout)
+        root.child(chrome)
+            .child(layout)
+            .children(self.render_menu(window, cx))
     }
 }
 

@@ -1,6 +1,7 @@
 //! Host groups: cards, navigation and their editor.
 use gpui::{
-    AppContext, Context, Div, Entity, Focusable, FontWeight, Window, div, prelude::*, px, rgb,
+    AppContext, Context, Div, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent, Window,
+    div, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -18,6 +19,8 @@ pub(crate) struct GroupEditor {
     pub(crate) original: Option<String>,
     pub(crate) name: Entity<TextField>,
     pub(crate) confirm_delete: bool,
+    /// Host waiting to move into the group being created.
+    pub(crate) assign: Option<i64>,
 }
 
 impl Workspace {
@@ -55,6 +58,7 @@ impl Workspace {
             original,
             name,
             confirm_delete: false,
+            assign: None,
         });
         cx.notify();
     }
@@ -72,11 +76,15 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let original = editor.original.clone();
-        self.apply_change(Change::SaveGroup { original, name }, cx);
+        let change = Change::SaveGroup {
+            original: editor.original.clone(),
+            name,
+            assign: editor.assign,
+        };
+        self.apply_change(change, cx);
     }
 
-    fn confirm_group_delete(&mut self, confirm: bool, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_group_delete(&mut self, confirm: bool, cx: &mut Context<Self>) {
         if !self.saving
             && let Some(editor) = &mut self.group_editor
         {
@@ -123,51 +131,59 @@ impl Workspace {
         let mut cards = div().flex().flex_wrap().gap_2();
         for (position, (name, count)) in groups.into_iter().enumerate() {
             let target = name.clone();
-            cards =
-                cards.child(
-                    motion
-                        .surface(
-                            ("group", position),
-                            Palette::new(0xffffff, 0xf2f5fa, 0xe6ecf5),
-                            true,
-                            window,
-                            cx,
-                        )
-                        // Two fit beside the inspector at the minimum window width.
-                        .w(px(164.))
-                        .h(px(58.))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(rgb(LINE))
-                        .cursor_pointer()
-                        .child(tile(icons::GROUP, GROUP_COLOR, false))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    text(name)
-                                        .truncate()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(
-                                    text(match count {
-                                        1 => "1 host".to_owned(),
-                                        count => format!("{count} hosts"),
-                                    })
-                                    .text_size(px(11.))
-                                    .text_color(rgb(MUTED)),
-                                ),
-                        )
-                        .on_activate(cx.listener(move |this, _, _, cx| {
+            let menu_target = name.clone();
+            cards = cards.child(
+                motion
+                    .surface(
+                        ("group", position),
+                        Palette::new(0xffffff, 0xf2f5fa, 0xe6ecf5),
+                        true,
+                        window,
+                        cx,
+                    )
+                    // Two fit beside the inspector at the minimum window width.
+                    .w(px(164.))
+                    .h(px(58.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .cursor_pointer()
+                    .child(tile(icons::GROUP, GROUP_COLOR, false))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                text(name)
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                text(match count {
+                                    1 => "1 host".to_owned(),
+                                    count => format!("{count} hosts"),
+                                })
+                                .text_size(px(11.))
+                                .text_color(rgb(MUTED)),
+                            ),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.open_group_menu(menu_target.clone(), event.position, window, cx)
+                        }),
+                    )
+                    .on_activate(
+                        cx.listener(move |this, _, _, cx| {
                             this.open_group(Some(target.clone()), cx)
-                        })),
-                );
+                        }),
+                    ),
+            );
         }
         cards
     }
