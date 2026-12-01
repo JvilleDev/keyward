@@ -2,18 +2,86 @@
 use std::{
     cell::Cell,
     rc::Rc,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
 use gpui::{
     App, BoxShadow, Div, ElementId, FocusHandle, KeyBinding, MouseButton, Rgba, Stateful, Window,
-    actions, div, point, prelude::*, px, rgb,
+    actions, div, point, prelude::*, px, relative, rgb,
 };
 
 actions!(keyward_motion, [ActivateControl]);
 
 const PRESS_TIME: Duration = Duration::from_millis(85);
 const TRANSITION_TIME: Duration = Duration::from_millis(150);
+const ENTER_TIME: Duration = Duration::from_millis(220);
+const STAGGER: Duration = Duration::from_millis(28);
+/// Later items of a long list appear together instead of keeping the user waiting.
+const STAGGER_LIMIT: usize = 10;
+/// How far entering content travels.
+const RISE: f32 = 7.;
+/// Shared start of every loop, so loaders move in step.
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn ease_out(progress: f32) -> f32 {
+    1. - (1. - progress).powi(3)
+}
+
+/// A number moving towards its latest target.
+#[derive(Clone, Copy)]
+struct Tween {
+    from: f32,
+    to: f32,
+    start: Instant,
+    duration: Duration,
+}
+
+impl Tween {
+    fn settled(value: f32, now: Instant) -> Self {
+        Self {
+            from: value,
+            to: value,
+            start: now,
+            duration: Duration::ZERO,
+        }
+    }
+
+    /// Restarts from wherever it is now when the target changes.
+    fn retarget(self, to: f32, now: Instant, duration: Duration, delay: Duration) -> Self {
+        if to == self.to {
+            return self;
+        }
+        Self {
+            from: self.sample(now).0,
+            to,
+            start: now + delay,
+            duration,
+        }
+    }
+
+    /// The value at `now`, and whether it is still moving.
+    fn sample(self, now: Instant) -> (f32, bool) {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed >= self.duration {
+            return (self.to, false);
+        }
+        let t = ease_out(elapsed.as_secs_f32() / self.duration.as_secs_f32());
+        (self.from + (self.to - self.from) * t, true)
+    }
+}
+
+/// Fade and slide for content that has just appeared.
+pub(crate) trait Rise: Styled + Sized {
+    /// Not for absolutely positioned elements: it makes them relative.
+    fn rise(self, progress: f32) -> Self {
+        self.opacity(progress)
+            .relative()
+            .top(px(RISE * (1. - progress)))
+    }
+}
+
+impl<E: Styled> Rise for E {}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -85,7 +153,7 @@ impl Transition {
             return (self.to, false);
         }
         let progress = elapsed.as_secs_f32() / self.duration.as_secs_f32();
-        let t = 1. - (1. - progress).powi(3);
+        let t = ease_out(progress);
         let fill = self.from.fill.blend(Rgba {
             a: t,
             ..self.to.fill
@@ -214,6 +282,84 @@ impl MotionFrame {
             })
     }
 
+    /// Moves a value from `initial`, on first appearance, to every new `target`.
+    /// The state lasts while it is asked for on every frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tween(
+        &self,
+        id: impl Into<ElementId>,
+        initial: f32,
+        target: f32,
+        duration: Duration,
+        delay: Duration,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> f32 {
+        let state = window.use_keyed_state(id.into(), cx, |_, _| {
+            Cell::new(Tween::settled(initial, self.now))
+        });
+        let tween = if self.immediate {
+            Tween::settled(target, self.now)
+        } else {
+            state
+                .read(cx)
+                .get()
+                .retarget(target, self.now, duration, delay)
+        };
+        state.read(cx).set(tween);
+        let (value, animating) = tween.sample(self.now);
+        self.animating.set(self.animating.get() || animating);
+        value
+    }
+
+    /// Progress from 0 to 1 since `id` appeared on screen.
+    pub(crate) fn enter(&self, id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> f32 {
+        self.enter_nth(id, 0, window, cx)
+    }
+
+    /// Like `enter`, for the item at `position` of a list that appears in sequence.
+    pub(crate) fn enter_nth(
+        &self,
+        id: impl Into<ElementId>,
+        position: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> f32 {
+        let delay = STAGGER * position.min(STAGGER_LIMIT) as u32;
+        self.tween(id, 0., 1., ENTER_TIME, delay, window, cx)
+    }
+
+    /// Position from 0 to 1 within a repeating cycle, for loaders.
+    /// Holds still halfway when motion is off.
+    pub(crate) fn cycle(&self, period: Duration) -> f32 {
+        if self.immediate {
+            return 0.5;
+        }
+        self.animating.set(true);
+        let elapsed = self.now.saturating_duration_since(*EPOCH);
+        (elapsed.as_secs_f64() / period.as_secs_f64()).fract() as f32
+    }
+
+    /// A slow breathing opacity for things that are waiting.
+    pub(crate) fn pulse(&self) -> f32 {
+        let phase = self.cycle(Duration::from_millis(1400));
+        0.7 + 0.3 * (phase * std::f32::consts::TAU).cos()
+    }
+
+    /// The moving segment of an indeterminate bar, for a clipping, relative track.
+    pub(crate) fn sweep(&self, color: u32) -> Div {
+        const WIDTH: f32 = 0.35;
+        let phase = self.cycle(Duration::from_millis(1200));
+        div()
+            .absolute()
+            .top_0()
+            .h_full()
+            .left(relative(phase * (1. + WIDTH) - WIDTH))
+            .w(relative(WIDTH))
+            .rounded_full()
+            .bg(rgb(color))
+    }
+
     pub(crate) fn finish(&self, window: &Window) {
         if self.animating.get() {
             window.request_animation_frame();
@@ -253,6 +399,24 @@ fn reduce_motion() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tween_waits_for_its_delay_and_retargets_from_the_current_value() {
+        let now = Instant::now();
+        let delay = Duration::from_millis(50);
+        let tween = Tween::settled(0., now).retarget(1., now, ENTER_TIME, delay);
+        assert_eq!(tween.sample(now + delay / 2), (0., true));
+        let midpoint = now + delay + ENTER_TIME / 2;
+        let (current, moving) = tween.sample(midpoint);
+        assert!(moving && current > 0. && current < 1.);
+
+        let back = tween.retarget(0., midpoint, ENTER_TIME, Duration::ZERO);
+        assert_eq!(back.sample(midpoint).0, current);
+        assert_eq!(back.sample(midpoint + ENTER_TIME), (0., false));
+        // Asking for the same target again does not restart it.
+        let same = back.retarget(0., midpoint + ENTER_TIME, ENTER_TIME, delay);
+        assert_eq!(same.start, back.start);
+    }
 
     #[test]
     fn transition_starts_at_the_current_tone_and_stops_on_time() {

@@ -55,6 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
 
+            branding::load_fonts(cx);
             Workspace::bind_keys(cx);
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {

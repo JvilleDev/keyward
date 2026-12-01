@@ -223,6 +223,8 @@ impl Sample {
 }
 
 pub(crate) enum Update {
+    /// A new attempt after a failure.
+    Connecting,
     System(&'static str),
     Metrics(Box<Metrics>),
     /// Without `retry` the monitor has stopped and waits for the user.
@@ -259,6 +261,9 @@ pub(crate) fn start(
                 return;
             }
             sleep(RETRY).await;
+            if updates.send(Update::Connecting).await.is_err() {
+                return;
+            }
         }
     });
     Ok((Watch(task.abort_handle()), receiver))

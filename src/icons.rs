@@ -5,7 +5,6 @@ use gpui::{AssetSource, SharedString};
 pub(crate) const SERVER: &str = "server";
 pub(crate) const TERMINAL: &str = "terminal";
 pub(crate) const KEY: &str = "key";
-pub(crate) const LOCK: &str = "lock";
 pub(crate) const SHIELD: &str = "shield";
 pub(crate) const PLUS: &str = "plus";
 pub(crate) const EXTERNAL: &str = "external";
@@ -62,9 +61,6 @@ impl AssetSource for Icons {
                 r#"M6 4h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Zm1 5 3 3-3 3m6 0h4"#
             }
             KEY => r#"M11 12a4.5 4.5 0 1 0 1 1l4-4 2 2 2-2-2-2 3-3-2-2Z"#,
-            LOCK => {
-                r#"M7 10V8a5 5 0 0 1 10 0v2M6 10h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1Zm6 4v2"#
-            }
             SHIELD => r#"M12 3 20 6v6c0 4.4-4 7.3-8 9-4-1.7-8-4.6-8-9V6l8-3Zm0 5v4m0 3h.1"#,
             PLUS => r#"M12 5v14M5 12h14"#,
             GROUP => r#"M4 4h6v6H4Zm10 0h6v6h-6ZM4 14h6v6H4Zm10 0h6v6h-6Z"#,
@@ -88,7 +84,6 @@ impl AssetSource for Icons {
             SERVER,
             TERMINAL,
             KEY,
-            LOCK,
             SHIELD,
             PLUS,
             EXTERNAL,

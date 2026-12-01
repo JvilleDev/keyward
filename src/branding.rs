@@ -1,6 +1,26 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock},
+};
 
-use gpui::{Image, ImageFormat};
+use gpui::{App, Image, ImageFormat};
+
+/// The interface font, bundled so it looks the same on every Mac.
+pub(crate) const UI_FONT: &str = "Inter";
+
+/// Static cuts of the weights the interface uses. The system font changes its shapes
+/// with the size, and GPUI then clips the bottom of large titles.
+pub(crate) fn load_fonts(cx: &App) {
+    let fonts: [&[u8]; 4] = [
+        include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+        include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+        include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+        include_bytes!("../assets/fonts/Inter-Bold.ttf"),
+    ];
+    if let Err(error) = cx.text_system().add_fonts(fonts.map(Cow::Borrowed).into()) {
+        eprintln!("Keyward: no se pudo cargar la fuente {UI_FONT}: {error}");
+    }
+}
 
 pub(crate) fn titlebar_icon() -> Arc<Image> {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();

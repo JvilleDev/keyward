@@ -1,4 +1,6 @@
 //! The context menu shared by every screen. `menus` decides what goes in it.
+use std::time::Duration;
+
 use gpui::{
     App, Context, Div, FocusHandle, FontWeight, KeyBinding, MouseButton, Pixels, Point,
     SharedString, Size, Window, actions, deferred, div, point, prelude::*, px, rgb,
@@ -6,6 +8,7 @@ use gpui::{
 
 use crate::{
     menus::Action,
+    motion::MotionFrame,
     ui::{LINE, MUTED, text},
     workspace::Workspace,
 };
@@ -21,6 +24,8 @@ const SEPARATOR: f32 = 9.;
 const PADDING: f32 = 5.;
 const BORDER: f32 = 1.;
 const MARGIN: f32 = 6.;
+/// Menus should feel instant.
+const MENU_TIME: Duration = Duration::from_millis(130);
 
 pub(crate) fn bind_keys(cx: &mut App) {
     let context = Some("KeywardMenu");
@@ -294,14 +299,28 @@ impl Workspace {
 
     pub(crate) fn render_menu(
         &self,
-        window: &Window,
+        motion: &MotionFrame,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Deferred> {
         let menu = self.menu.as_ref()?;
         let viewport = window.viewport_size();
         let origin = place(menu.at, height(&menu.entries), viewport);
+        // Keyed by position, so a menu opened elsewhere appears again.
+        let key = format!("menu-{:?}", menu.at);
+        let shown = motion.tween(
+            SharedString::from(key),
+            0.,
+            1.,
+            MENU_TIME,
+            Duration::ZERO,
+            window,
+            cx,
+        );
         let root = self
             .menu_panel(false, &menu.entries, menu.active, origin, viewport, cx)
+            .opacity(shown)
+            .mt(px(-4. * (1. - shown)))
             .key_context("KeywardMenu")
             .track_focus(&menu.focus)
             .on_action(cx.listener(|this, _: &Previous, _, cx| {
@@ -348,7 +367,17 @@ impl Workspace {
         if let (Some(entries), Some(parent)) = (menu.submenu(), menu.expanded) {
             let offset: f32 = menu.entries[..parent].iter().map(Entry::height).sum();
             let at = place_submenu(origin, offset, height(entries), viewport);
-            layer = layer.child(self.menu_panel(true, entries, menu.sub_active, at, viewport, cx));
+            let shown = motion.tween(
+                ("submenu-in", parent),
+                0.,
+                1.,
+                MENU_TIME,
+                Duration::ZERO,
+                window,
+                cx,
+            );
+            let panel = self.menu_panel(true, entries, menu.sub_active, at, viewport, cx);
+            layer = layer.child(panel.opacity(shown).ml(px(-4. * (1. - shown))));
         }
         Some(deferred(layer).with_priority(1))
     }

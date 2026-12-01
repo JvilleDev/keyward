@@ -1,6 +1,6 @@
 use gpui::{
     AppContext, Context, Div, Focusable, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
-    ScrollHandle, Window, div, prelude::*, px, rgb, svg,
+    ScrollHandle, SharedString, Window, div, prelude::*, px, rgb, svg,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -14,7 +14,7 @@ use crate::{
     hosts::{Host, HostAuth},
     icons,
     menus::Action,
-    motion::{Activate, MotionFrame, Palette},
+    motion::{Activate, MotionFrame, Palette, Rise},
     ssh::{self, Auth, Event, Password, Target},
     terminal::Terminal,
     text_field::TextField,
@@ -644,8 +644,11 @@ impl Workspace {
             let selected = self.ssh.active == Some(id);
             let fill = if selected { 0xfcfcfd } else { CHROME };
             let label = tab.host.name.clone();
+            let shown = motion.enter(("ssh-tab-in", id), window, cx);
+            let waiting = matches!(tab.status, SessionStatus::Connecting);
             tabs = tabs.child(
                 div()
+                    .rise(shown)
                     .flex()
                     .flex_shrink_0()
                     .items_center()
@@ -683,7 +686,10 @@ impl Workspace {
                                 FontWeight::MEDIUM
                             })
                             .text_color(rgb(if selected { 0x23252a } else { MUTED }))
-                            .child(status_dot(tab.status.color()))
+                            .child(
+                                status_dot(tab.status.color())
+                                    .when(waiting, |dot| dot.opacity(motion.pulse())),
+                            )
                             .child(div().max_w(px(145.)).truncate().child(label))
                             .on_activate(cx.listener(move |this, _, window, cx| {
                                 this.select_session(id, window, cx)
@@ -738,6 +744,7 @@ impl Workspace {
             .iter()
             .find(|tab| Some(tab.id) == self.ssh.active)
         else {
+            let shown = motion.enter("ssh-no-sessions", window, cx);
             return pane.child(session_state(
                 state_heading(
                     icons::TERMINAL,
@@ -745,6 +752,7 @@ impl Workspace {
                     "No hay sesiones abiertas",
                     "Elige un host para iniciar una sesión SSH.",
                 )
+                .rise(shown)
                 .child(
                     button(
                         "ssh-go-hosts",
@@ -764,7 +772,9 @@ impl Workspace {
         let endpoint = format!("{}@{}:{}", tab.username, tab.host.hostname, tab.host.port);
 
         let body = if tab.opened_shell {
+            let shown = motion.enter(("ssh-terminal-in", id), window, cx);
             div()
+                .opacity(shown)
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
@@ -777,6 +787,16 @@ impl Workspace {
                     MUTED,
                     "Conectando por SSH…",
                     "Esperando respuesta del servidor.",
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w(px(160.))
+                        .h(px(4.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(rgb(0xe8eaee))
+                        .child(motion.sweep(0x8f99ab)),
                 ),
                 SessionStatus::Ended(result) => {
                     let (title, message) = match result {
@@ -909,7 +929,9 @@ impl Workspace {
                     ),
                 SessionStatus::Connected => unreachable!("connected sessions have an open shell"),
             };
-            session_state(state).into_any_element()
+            let key = format!("ssh-state-{id}-{}", tab.status.label());
+            let shown = motion.enter(SharedString::from(key), window, cx);
+            session_state(state.rise(shown)).into_any_element()
         };
 
         let mut footer = div()
@@ -924,7 +946,12 @@ impl Workspace {
             .bg(rgb(CHROME))
             .text_size(px(11.))
             .text_color(rgb(MUTED))
-            .child(status_dot(tab.status.color()))
+            .child(
+                status_dot(tab.status.color())
+                    .when(matches!(tab.status, SessionStatus::Connecting), |dot| {
+                        dot.opacity(motion.pulse())
+                    }),
+            )
             .child(
                 div()
                     .flex_shrink_0()

@@ -13,7 +13,8 @@ version=$(cargo pkgid | sed 's/.*[#@]//')
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/keyward "$app/Contents/MacOS/keyward"
-cp assets/Keyward.icns licenses/GPUI-APACHE-2.0.txt "$app/Contents/Resources/"
+cp assets/Keyward.icns licenses/GPUI-APACHE-2.0.txt licenses/INTER-OFL.txt \
+    "$app/Contents/Resources/"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

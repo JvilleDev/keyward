@@ -1,23 +1,28 @@
 //! Live overview of every host. Polling only runs while this screen is open.
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use gpui::{
-    Context, Div, FontWeight, MouseButton, MouseDownEvent, Window, div, prelude::*, px, relative,
-    rgb,
+    Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*,
+    px, relative, rgb,
 };
 
 use crate::{
     hosts::{Host, HostAuth},
+    icons,
     menus::Action,
     monitor::{self, Metrics, Update},
-    motion::{Activate, MotionFrame, Palette},
-    ui::{Button, LINE, MUTED, button, host_tile, text},
-    workspace::Workspace,
+    motion::{Activate, MotionFrame, Palette, Rise},
+    ui::{Button, LINE, MUTED, button, glyph, host_tile, text},
+    workspace::{View, Workspace},
 };
 
 const GOOD: u32 = 0x278061;
 const WARNING: u32 = 0xc07a12;
 const CRITICAL: u32 = 0xc03a3f;
+const TRACK: u32 = 0xe8eaee;
+const SKELETON: u32 = 0xd3d7df;
+/// How long a bar takes to reach a new reading.
+const FILL_TIME: Duration = Duration::from_millis(500);
 /// Three cards fit beside the sidebar in the default window.
 const CARD_WIDTH: f32 = 296.;
 
@@ -99,6 +104,8 @@ impl Workspace {
                                 return;
                             }
                         }
+                        let _ =
+                            workspace.update(cx, |this, cx| this.monitor_ended(id, generation, cx));
                     })
                     .detach();
                 }
@@ -120,6 +127,27 @@ impl Workspace {
         }
     }
 
+    /// Picks up a host added while the screen is open.
+    pub(crate) fn monitor_new_host(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.view == View::Monitor && !self.monitor.hosts.contains_key(&id) {
+            self.retry_monitor(id, cx);
+        }
+    }
+
+    /// The poller is gone; unless it explained why, nothing else will arrive.
+    fn monitor_ended(&mut self, id: i64, generation: u64, cx: &mut Context<Self>) {
+        let silent = self.monitor.hosts.get(&id).is_some_and(|entry| {
+            entry.generation == generation && !matches!(entry.state, State::Failed { .. })
+        });
+        if silent {
+            let failed = Update::Failed {
+                message: "El monitor se detuvo inesperadamente.".into(),
+                retry: false,
+            };
+            self.receive_update(id, generation, failed, cx);
+        }
+    }
+
     fn receive_update(&mut self, id: i64, generation: u64, update: Update, cx: &mut Context<Self>) {
         let Some(entry) = self
             .monitor
@@ -130,6 +158,7 @@ impl Workspace {
             return;
         };
         match update {
+            Update::Connecting => entry.state = State::Connecting,
             Update::System(system) => {
                 let (hostname, port) = (entry.hostname.clone(), entry.port);
                 self.remember_system(id, hostname, port, system, cx);
@@ -176,8 +205,8 @@ impl Workspace {
             count(|state| matches!(state, State::Failed { .. } | State::Unconfigured(_))),
         );
         let mut cards = div().flex().flex_wrap().items_start().gap_3().pb_4();
-        for host in hosts {
-            cards = cards.child(self.render_monitor_card(host, motion, window, cx));
+        for (position, host) in hosts.into_iter().enumerate() {
+            cards = cards.child(self.render_monitor_card(host, position, motion, window, cx));
         }
         if self.hosts.is_empty() {
             cards = cards.child(
@@ -242,12 +271,14 @@ impl Workspace {
     fn render_monitor_card(
         &self,
         host: &Host,
+        position: usize,
         motion: &MotionFrame,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let id = host.id;
         let entry = self.monitor.hosts.get(&id);
+        let shown = motion.enter_nth(("monitor-card", id as u64), position, window, cx);
         let (status, color) = match entry.map(|entry| &entry.state) {
             None | Some(State::Connecting) => ("Conectando", 0x465872),
             Some(State::Online) => ("En línea", GOOD),
@@ -259,7 +290,8 @@ impl Workspace {
             Some(group) => format!("{} · {group}", host.hostname),
             None => host.hostname.clone(),
         };
-        let mut card = div()
+        let card = div()
+            .rise(shown)
             .w(px(CARD_WIDTH))
             .p_3()
             .flex()
@@ -299,51 +331,88 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        text(status)
+                        div()
                             .flex_shrink_0()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(color)),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(rgb(color))
+                                    .when(status == "Conectando", |dot| {
+                                        dot.opacity(motion.pulse())
+                                    }),
+                            )
+                            .child(
+                                text(status)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(color)),
+                            ),
                     ),
             );
-        let Some(entry) = entry else {
-            return card;
+
+        let metrics = entry.and_then(|entry| entry.metrics.as_deref());
+        let readings = match entry.map(|entry| &entry.state) {
+            Some(State::Failed { .. }) => placeholders(|| Reading::Failed),
+            Some(State::Unconfigured(_)) => placeholders(|| Reading::Empty("—")),
+            _ => metrics.map_or_else(|| placeholders(|| Reading::Loading), gauges),
         };
-        match &entry.state {
-            State::Connecting => card.child(note("Esperando la primera lectura…")),
-            State::Online => match &entry.metrics {
-                Some(metrics) => card.children(readings(metrics)),
-                None => card,
-            },
-            State::Failed { message, retry } => {
-                card = card.child(note(message.clone()));
-                if *retry {
-                    return card.child(note("Nuevo intento en 30 segundos."));
-                }
-                card.child(
+        let mut card = card;
+        for (slot, reading) in readings.into_iter().enumerate() {
+            let key = format!("gauge-{id}-{slot}");
+            card = card.child(gauge(key, reading, motion, window, cx));
+        }
+
+        // The details of a healthy host, or what went wrong and what to do about it.
+        let footer = div()
+            .h(px(64.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .justify_between();
+        let footer = match entry.map(|entry| &entry.state) {
+            Some(State::Failed { message, retry }) => {
+                let shown = motion.enter(("monitor-failed", id as u64), window, cx);
+                let label = if *retry {
+                    "Reintentar ahora · automático en 30 s"
+                } else {
+                    "Reintentar"
+                };
+                footer.rise(shown).child(note(message.clone())).child(
+                    card_action(("monitor-retry", id as u64), label, motion, window, cx)
+                        .on_activate(cx.listener(move |this, _, _, cx| this.retry_monitor(id, cx))),
+                )
+            }
+            Some(State::Unconfigured(message)) => {
+                let shown = motion.enter(("monitor-unconfigured", id as u64), window, cx);
+                footer.rise(shown).child(note(*message)).child(
                     card_action(
-                        ("monitor-retry", id as u64),
-                        "Reintentar",
+                        ("monitor-configure", id as u64),
+                        "Configurar acceso",
                         motion,
                         window,
                         cx,
                     )
-                    .on_activate(cx.listener(move |this, _, _, cx| this.retry_monitor(id, cx))),
+                    .on_activate(cx.listener(move |this, _, window, cx| {
+                        this.perform(Action::EditHost(id), window, cx)
+                    })),
                 )
             }
-            State::Unconfigured(message) => card.child(note(*message)).child(
-                card_action(
-                    ("monitor-configure", id as u64),
-                    "Configurar acceso",
-                    motion,
-                    window,
-                    cx,
-                )
-                .on_activate(cx.listener(move |this, _, window, cx| {
-                    this.perform(Action::EditHost(id), window, cx)
-                })),
-            ),
-        }
+            _ => {
+                let values = metrics.map_or_else(|| DETAILS.map(|_| Reading::Loading), details);
+                let mut footer = footer;
+                for (slot, (label, reading)) in DETAILS.into_iter().zip(values).enumerate() {
+                    let key = format!("detail-{id}-{slot}");
+                    footer =
+                        footer.child(stat_line(key, label.into(), reading, motion, window, cx));
+                }
+                footer
+            }
+        };
+        card.child(footer)
     }
 }
 
@@ -399,8 +468,10 @@ fn card_action(
             cx,
         )
         .flex()
+        .flex_shrink_0()
+        .items_center()
         .justify_center()
-        .py_1()
+        .h(px(26.))
         .rounded(px(6.))
         .border_1()
         .border_color(rgb(LINE))
@@ -410,92 +481,222 @@ fn card_action(
 }
 
 fn note(message: impl Into<gpui::SharedString>) -> Div {
-    text(message).text_size(px(11.)).text_color(rgb(MUTED))
+    text(message)
+        .text_size(px(11.))
+        .line_height(px(15.))
+        .line_clamp(2)
+        .overflow_hidden()
+        .text_ellipsis()
+        .text_color(rgb(MUTED))
 }
 
-fn readings(metrics: &Metrics) -> Vec<Div> {
-    let mut rows = vec![
-        gauge(
-            format!("CPU · {} núcleos", metrics.cores),
-            metrics.cpu.map_or_else(|| "Midiendo…".into(), percent),
-            metrics.cpu.unwrap_or_default(),
-        ),
-        gauge(
-            "RAM".into(),
-            format!(
-                "{} / {} · {}",
-                size(metrics.memory.used),
-                size(metrics.memory.total),
-                percent(metrics.memory.fraction())
-            ),
-            metrics.memory.fraction(),
-        ),
-    ];
-    if metrics.swap.total > 0 {
-        rows.push(gauge(
-            "Swap".into(),
-            format!("{} / {}", size(metrics.swap.used), size(metrics.swap.total)),
+/// What one statistic of a card can show.
+#[derive(Debug, PartialEq)]
+enum Reading {
+    Loading,
+    Failed,
+    /// Nothing to measure, or not allowed to yet.
+    Empty(&'static str),
+    Value(String),
+}
+
+#[derive(Debug, PartialEq)]
+struct Gauge {
+    label: String,
+    reading: Reading,
+    fraction: f32,
+}
+
+impl Gauge {
+    fn new(label: impl Into<String>, reading: Reading) -> Self {
+        Self {
+            label: label.into(),
+            reading,
+            fraction: 0.,
+        }
+    }
+
+    fn value(label: impl Into<String>, value: String, fraction: f32) -> Self {
+        Self {
+            fraction,
+            ..Self::new(label, Reading::Value(value))
+        }
+    }
+
+    fn usage(label: impl Into<String>, used: u64, total: u64, fraction: f32) -> Self {
+        let value = format!("{} / {} · {}", size(used), size(total), percent(fraction));
+        Self::value(label, value, fraction)
+    }
+}
+
+/// Every card has the same rows in every state, so none of them changes size.
+const GAUGES: [&str; 5] = ["CPU", "RAM", "Swap", "Disco /", "Disco adicional"];
+const DETAILS: [&str; 3] = ["Carga", "Red", "Encendido"];
+
+/// The gauges while there are no metrics.
+fn placeholders(reading: fn() -> Reading) -> [Gauge; 5] {
+    GAUGES.map(|label| Gauge::new(label, reading()))
+}
+
+fn gauges(metrics: &Metrics) -> [Gauge; 5] {
+    let cpu_label = format!("CPU · {} núcleos", metrics.cores);
+    let cpu = match metrics.cpu {
+        Some(cpu) => Gauge::value(cpu_label, percent(cpu), cpu),
+        // Needs a second reading to compare with.
+        None => Gauge::new(cpu_label, Reading::Loading),
+    };
+    let memory = Gauge::usage(
+        "RAM",
+        metrics.memory.used,
+        metrics.memory.total,
+        metrics.memory.fraction(),
+    );
+    let swap = if metrics.swap.total > 0 {
+        Gauge::usage(
+            "Swap",
+            metrics.swap.used,
+            metrics.swap.total,
             metrics.swap.fraction(),
-        ));
-    }
-    for disk in metrics.disks.iter().take(4) {
-        rows.push(gauge(
-            format!("Disco {}", disk.mount),
-            format!(
-                "{} / {} · {}",
-                size(disk.used),
-                size(disk.total),
-                percent(disk.fraction())
-            ),
-            disk.fraction(),
-        ));
-    }
-    if metrics.disks.len() > 4 {
-        rows.push(note(format!("y {} discos más", metrics.disks.len() - 4)));
-    }
-    let [one, five, fifteen] = metrics.load;
-    rows.push(note(format!("Carga {one:.2}  {five:.2}  {fifteen:.2}")));
-    if let Some((received, sent)) = metrics.network {
-        rows.push(note(format!(
-            "Red ↓ {}/s  ↑ {}/s",
-            bytes(received),
-            bytes(sent)
-        )));
-    }
-    rows.push(note(format!("Encendido hace {}", duration(metrics.uptime))));
-    rows
+        )
+    } else {
+        Gauge::new("Swap", Reading::Empty("No configurada"))
+    };
+    let disk_gauge = |disk: &monitor::Disk, more: usize| {
+        let label = match more {
+            0 => format!("Disco {}", disk.mount),
+            more => format!("Disco {} · {more} más", disk.mount),
+        };
+        Gauge::usage(label, disk.used, disk.total, disk.fraction())
+    };
+    // The root disk comes first; the second row is for the fullest of the rest.
+    let (root, others) = match metrics.disks.split_first() {
+        Some((root, others)) => (disk_gauge(root, 0), others),
+        None => (Gauge::new("Disco /", Reading::Failed), &[][..]),
+    };
+    let other = others
+        .iter()
+        .max_by(|a, b| a.fraction().total_cmp(&b.fraction()))
+        .map_or_else(
+            || Gauge::new("Disco adicional", Reading::Empty("—")),
+            |disk| disk_gauge(disk, others.len() - 1),
+        );
+    [cpu, memory, swap, root, other]
 }
 
-fn gauge(label: String, value: String, fraction: f32) -> Div {
-    let color = if fraction >= 0.9 {
-        CRITICAL
-    } else if fraction >= 0.7 {
-        WARNING
-    } else {
-        GOOD
+fn details(metrics: &Metrics) -> [Reading; 3] {
+    let [one, five, fifteen] = metrics.load;
+    [
+        Reading::Value(format!("{one:.2}  {five:.2}  {fifteen:.2}")),
+        metrics
+            .network
+            .map_or(Reading::Loading, |(received, sent)| {
+                Reading::Value(format!("↓ {}/s  ↑ {}/s", bytes(received), bytes(sent)))
+            }),
+        Reading::Value(format!("hace {}", duration(metrics.uptime))),
+    ]
+}
+
+/// A label with its reading on the right, in a line of fixed height.
+fn stat_line(
+    key: String,
+    label: String,
+    reading: Reading,
+    motion: &MotionFrame,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Div {
+    let value = match reading {
+        Reading::Loading => div()
+            .w(px(54.))
+            .h(px(8.))
+            .rounded_full()
+            .bg(rgb(SKELETON))
+            .opacity(motion.pulse()),
+        Reading::Failed => {
+            let shown = motion.enter(SharedString::from(format!("{key}-failed")), window, cx);
+            div()
+                .opacity(shown)
+                .child(glyph(icons::WINDOW_CLOSE, 13., CRITICAL))
+        }
+        Reading::Empty(value) => text(value).text_color(rgb(MUTED)),
+        Reading::Value(value) => {
+            let shown = motion.enter(SharedString::from(format!("{key}-value")), window, cx);
+            text(value).font_weight(FontWeight::MEDIUM).opacity(shown)
+        }
+    };
+    div()
+        .h(px(16.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_size(px(11.))
+        .child(text(label).min_w_0().truncate().text_color(rgb(MUTED)))
+        .child(value.flex_shrink_0())
+}
+
+fn gauge(
+    key: String,
+    gauge: Gauge,
+    motion: &MotionFrame,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Div {
+    let track = div()
+        .relative()
+        .h(px(5.))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(rgb(TRACK));
+    let fill = match gauge.reading {
+        Reading::Empty(_) => None,
+        Reading::Loading => Some(motion.sweep(SKELETON)),
+        Reading::Failed | Reading::Value(_) => {
+            let (fraction, color) = match gauge.reading {
+                Reading::Failed => (1., CRITICAL),
+                _ => (gauge.fraction.clamp(0., 1.), level(gauge.fraction)),
+            };
+            let fraction = motion.tween(
+                SharedString::from(format!("{key}-fill")),
+                0.,
+                fraction,
+                FILL_TIME,
+                Duration::ZERO,
+                window,
+                cx,
+            );
+            Some(
+                div()
+                    .h_full()
+                    .w(relative(fraction))
+                    .rounded_full()
+                    .bg(rgb(color)),
+            )
+        }
     };
     div()
         .flex()
         .flex_col()
         .gap_1()
-        .text_size(px(11.))
-        .child(
-            div()
-                .flex()
-                .justify_between()
-                .gap_2()
-                .child(text(label).min_w_0().truncate().text_color(rgb(MUTED)))
-                .child(text(value).flex_shrink_0().font_weight(FontWeight::MEDIUM)),
-        )
-        .child(
-            div().h(px(5.)).rounded_full().bg(rgb(0xe8eaee)).child(
-                div()
-                    .h_full()
-                    .w(relative(fraction.clamp(0., 1.)))
-                    .rounded_full()
-                    .bg(rgb(color)),
-            ),
-        )
+        .child(stat_line(
+            key,
+            gauge.label,
+            gauge.reading,
+            motion,
+            window,
+            cx,
+        ))
+        .child(track.children(fill))
+}
+
+fn level(fraction: f32) -> u32 {
+    if fraction >= 0.9 {
+        CRITICAL
+    } else if fraction >= 0.7 {
+        WARNING
+    } else {
+        GOOD
+    }
 }
 
 fn percent(fraction: f32) -> String {
@@ -536,6 +737,27 @@ fn duration(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reading_with_less_data_keeps_every_row() {
+        let metrics = Metrics {
+            cpu: None,
+            cores: 2,
+            memory: monitor::Usage { used: 1, total: 2 },
+            swap: monitor::Usage::default(),
+            load: [0.; 3],
+            uptime: 60,
+            network: None,
+            disks: Vec::new(),
+        };
+        let readings = gauges(&metrics).map(|gauge| gauge.reading);
+        assert_eq!(readings[0], Reading::Loading);
+        assert_eq!(readings[2], Reading::Empty("No configurada"));
+        // Without any disk the command that lists them failed.
+        assert_eq!(readings[3], Reading::Failed);
+        assert_eq!(readings[4], Reading::Empty("—"));
+        assert_eq!(details(&metrics)[1], Reading::Loading);
+    }
 
     #[test]
     fn formats_sizes_and_durations_for_people() {

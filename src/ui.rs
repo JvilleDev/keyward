@@ -1,21 +1,27 @@
 //! Native, local-first workspace presentation.
 use crate::{
+    branding,
     hosts::HostAuth,
     icons,
-    motion::{Activate, MotionFrame, Palette},
+    motion::{Activate, MotionFrame, Palette, Rise},
     system,
     window_chrome::WindowChrome,
     workspace::{Editor, Filter, HostMethod, View, Workspace},
 };
+use std::time::Duration;
+
 use gpui::{
-    Context, Div, FontWeight, MouseButton, MouseDownEvent, Stateful, Window, div, prelude::*, px,
-    rgb, svg,
+    Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, div,
+    prelude::*, px, rgb, svg,
 };
 
 const INK: u32 = 0x23252a;
 pub(crate) const MUTED: u32 = 0x626772;
 pub(crate) const LINE: u32 = 0xdce0e5;
 const SIDEBAR_WIDTH: f32 = 190.;
+const INSPECTOR_WIDTH: f32 = 300.;
+/// How long the details panel takes to open or close.
+const PANEL_TIME: Duration = Duration::from_millis(240);
 pub(crate) fn text(value: impl Into<gpui::SharedString>) -> Div {
     div().child(value.into())
 }
@@ -144,7 +150,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::action_previous))
             .bg(rgb(0xfcfcfd))
             .text_color(rgb(INK))
-            .font_family(".AppleSystemUIFont")
+            .font_family(branding::UI_FONT)
             .text_sm();
         let mut nav = div().flex().flex_col().gap_1();
         for (id, label, icon_path, view) in [
@@ -228,38 +234,30 @@ impl Render for Workspace {
             .pt_5()
             .flex()
             .flex_col()
-            .justify_between()
-            .child(nav)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(glyph(icons::LOCK, 14., MUTED))
-                    .child("Espacio local")
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .p_2(),
-            );
+            .child(nav);
         let layout = div().flex().flex_1().min_h_0().child(sidebar);
         if self.view == View::Sessions {
             let tabs = self.render_session_tabs(&motion, window, cx);
             let chrome = WindowChrome::render(Some((px(SIDEBAR_WIDTH), tabs)), &motion, window, cx);
-            let sessions = self.render_sessions(&motion, window, cx);
+            let shown = motion.enter("view-sessions", window, cx);
+            let sessions = self.render_sessions(&motion, window, cx).rise(shown);
+            let menu = self.render_menu(&motion, window, cx);
             motion.finish(window);
             return root
                 .child(chrome)
                 .child(layout.child(sessions))
-                .children(self.render_menu(window, cx));
+                .children(menu);
         }
         if self.view == View::Monitor {
             let chrome = WindowChrome::render(None, &motion, window, cx);
-            let monitor = self.render_monitor(&motion, window, cx);
+            let shown = motion.enter("view-monitor", window, cx);
+            let monitor = self.render_monitor(&motion, window, cx).rise(shown);
+            let menu = self.render_menu(&motion, window, cx);
             motion.finish(window);
             return root
                 .child(chrome)
                 .child(layout.child(monitor))
-                .children(self.render_menu(window, cx));
+                .children(menu);
         }
 
         let visible = self.visible_hosts(cx);
@@ -275,7 +273,14 @@ impl Render for Workspace {
                 "Usuarios y contraseñas reutilizables para tus hosts.",
             ),
         };
+        let view_key = if hosts_view {
+            "view-hosts"
+        } else {
+            "view-identities"
+        };
+        let shown = motion.enter(view_key, window, cx);
         let mut main = div()
+            .rise(shown)
             .flex_1()
             .min_w_0()
             .flex()
@@ -420,12 +425,19 @@ impl Render for Workspace {
                     .child(div().w(px(220.)).child(self.search.clone())),
             );
             if matches!(self.filter, Filter::OpenSsh) {
-                main = main.child(empty(
-                    "OpenSSH, próximamente",
-                    "La lectura de ~/.ssh/config todavía no está disponible.",
-                ));
+                let shown = motion.enter("empty-openssh", window, cx);
+                main = main.child(
+                    empty(
+                        "OpenSSH, próximamente",
+                        "La lectura de ~/.ssh/config todavía no está disponible.",
+                    )
+                    .rise(shown),
+                );
             } else {
-                let mut content = div().flex().flex_col().gap_2().pb_2();
+                // Changing filter or group brings the list in again.
+                let scope = format!("scope-{}-{:?}", self.filter as u8, self.group);
+                let shown = motion.enter(SharedString::from(scope), window, cx);
+                let mut content = div().rise(shown).flex().flex_col().gap_2().pb_2();
                 let groups = if let Some(group) = &self.group {
                     main = main.child(self.render_breadcrumb(group, &motion, window, cx));
                     Vec::new()
@@ -440,45 +452,48 @@ impl Render for Workspace {
                 }
                 if visible.is_empty() {
                     let searching = !self.search.read(cx).value().trim().is_empty();
-                    content = content.child(if !searching && (self.group.is_some() || self.hosts.is_empty()) {
-                    let (title, detail) = if self.group.is_some() {
-                        (
-                            "Este grupo está vacío",
-                            "Añade un host aquí o asigna este grupo al editar uno existente.",
+                    let shown = motion.enter("empty-hosts", window, cx);
+                    let placeholder = if !searching
+                        && (self.group.is_some() || self.hosts.is_empty())
+                    {
+                        let (title, detail) = if self.group.is_some() {
+                            (
+                                "Este grupo está vacío",
+                                "Añade un host aquí o asigna este grupo al editar uno existente.",
+                            )
+                        } else {
+                            (
+                                "Añade tu primer host",
+                                "Guarda un host para tener a mano sus datos de conexión.",
+                            )
+                        };
+                        empty(title, detail).child(
+                            button(
+                                "empty-new",
+                                "Añadir un host",
+                                Button::Primary,
+                                !self.saving,
+                                &motion,
+                                window,
+                                cx,
+                            )
+                            .child(glyph(icons::PLUS, 15., 0xffffff))
+                            .flex_row_reverse()
+                            .gap_2()
+                            .mt_2()
+                            .when(!self.saving, |button| {
+                                button.on_activate(
+                                    cx.listener(|this, _, window, cx| this.new_host(window, cx)),
+                                )
+                            }),
                         )
                     } else {
-                        (
-                            "Añade tu primer host",
-                            "Guarda un host para tener a mano sus datos de conexión.",
+                        empty(
+                            "No hay coincidencias",
+                            "Prueba con otro nombre, dirección o usuario.",
                         )
                     };
-                    empty(title, detail)
-                    .child(
-                        button(
-                            "empty-new",
-                            "Añadir un host",
-                            Button::Primary,
-                            !self.saving,
-                            &motion,
-                            window,
-                            cx,
-                        )
-                        .child(glyph(icons::PLUS, 15., 0xffffff))
-                        .flex_row_reverse()
-                        .gap_2()
-                        .mt_2()
-                        .when(!self.saving, |button| {
-                            button.on_activate(
-                                cx.listener(|this, _, window, cx| this.new_host(window, cx)),
-                            )
-                        }),
-                    )
-                } else {
-                    empty(
-                        "No hay coincidencias",
-                        "Prueba con otro nombre, dirección o usuario.",
-                    )
-                });
+                    content = content.child(placeholder.rise(shown));
                 } else {
                     let mut table = div()
                         .rounded_lg()
@@ -524,9 +539,10 @@ impl Render for Workspace {
                                 .child(text("Origen").w(px(83.)).flex_shrink_0())
                                 .child(text("Conexión").w(px(107.)).flex_shrink_0()),
                         );
-                    for host in &visible {
+                    for (position, host) in visible.iter().enumerate() {
                         let id = host.id;
                         let (status, status_color) = self.ssh.status_for(id);
+                        let shown = motion.enter_nth(("host-row", id as u64), position, window, cx);
                         table = table.child(
                             motion
                                 .surface(
@@ -540,6 +556,7 @@ impl Render for Workspace {
                                     window,
                                     cx,
                                 )
+                                .rise(shown)
                                 .h(px(64.))
                                 .px_3()
                                 .flex()
@@ -626,16 +643,22 @@ impl Render for Workspace {
             && self.identity_editor.is_none()
             && let Some(error) = &self.error
         {
+            let key = SharedString::from(format!("error-{error}"));
+            let shown = motion.enter(key, window, cx);
             main = main.child(
                 text(error.clone())
+                    .rise(shown)
                     .mt_4()
                     .text_sm()
                     .text_color(rgb(0xa63136)),
             );
         }
         if let Some(message) = &self.message {
+            let key = SharedString::from(format!("message-{message}"));
+            let shown = motion.enter(key, window, cx);
             main = main.child(
                 text(message.clone())
+                    .rise(shown)
                     .mt_4()
                     .text_sm()
                     .text_color(rgb(MUTED)),
@@ -662,16 +685,48 @@ impl Render for Workspace {
         );
         let mut layout = layout.child(main);
         // The panel also holds the editors, which can open with no host selected.
-        if hosts_view
-            && (self.selected_host().is_some()
-                || self.editor.is_some()
-                || self.group_editor.is_some()
-                || self.identity_editor.is_some())
-        {
+        let open = self.selected_host().is_some()
+            || self.editor.is_some()
+            || self.group_editor.is_some()
+            || self.identity_editor.is_some();
+        let width = if hosts_view {
+            let target = if open { INSPECTOR_WIDTH } else { 0. };
+            motion.tween(
+                "inspector-width",
+                0.,
+                target,
+                PANEL_TIME,
+                Duration::ZERO,
+                window,
+                cx,
+            )
+        } else {
+            0.
+        };
+        if open {
+            self.inspected = self.selected;
+        }
+        if hosts_view && (open || width > 0.) {
+            // While closing, keep showing the host that is on its way out.
+            let shown_host = self.selected_host().or_else(|| {
+                let id = self.inspected.filter(|_| !open)?;
+                self.hosts.iter().find(|host| host.id == id)
+            });
+            let content = if self.identity_editor.is_some() {
+                "inspector-identity".to_owned()
+            } else if let Some(editor) = &self.group_editor {
+                format!("inspector-group-{:?}", editor.original)
+            } else if let Some(editor) = &self.editor {
+                format!("inspector-editor-{:?}", editor.id)
+            } else {
+                format!("inspector-host-{:?}", shown_host.map(|host| host.id))
+            };
+            let appear = motion.enter(SharedString::from(content), window, cx);
             let mut inspector = div()
                 .id("inspector")
                 .overflow_y_scroll()
-                .w(px(300.))
+                .w(px(INSPECTOR_WIDTH))
+                .min_h_0()
                 .flex_shrink_0()
                 .bg(rgb(0xf5f6f8))
                 .border_l_1()
@@ -731,11 +786,13 @@ impl Render for Workspace {
                         ),
                 );
             if self.identity_editor.is_some() {
-                inspector = inspector.child(self.render_identity_editor(&motion, window, cx));
+                let panel = self.render_identity_editor(&motion, window, cx);
+                inspector = inspector.child(panel.rise(appear));
             } else if let Some(editor) = &self.group_editor {
-                inspector = inspector.child(self.render_group_editor(editor, &motion, window, cx));
+                let panel = self.render_group_editor(editor, &motion, window, cx);
+                inspector = inspector.child(panel.rise(appear));
             } else if let Some(editor) = &self.editor {
-                let mut form = div().p_5().flex().flex_col().gap_3().child(
+                let mut form = div().rise(appear).p_5().flex().flex_col().gap_3().child(
                     text(if editor.id.is_some() {
                         "Editar host"
                     } else {
@@ -806,7 +863,7 @@ impl Render for Workspace {
                         ),
                 );
                 inspector = inspector.child(form);
-            } else if let Some(host) = self.selected_host() {
+            } else if let Some(host) = shown_host {
                 let username = self.host_username(host);
                 let destination = if let Some(username) = &username {
                     format!("{username}@{}", host.hostname)
@@ -823,6 +880,7 @@ impl Render for Workspace {
                     None => "Sin configurar".into(),
                 };
                 let mut body = div()
+                    .rise(appear)
                     .p_5()
                     .flex()
                     .flex_col()
@@ -844,55 +902,55 @@ impl Render for Workspace {
                     .child(text("Keyward").text_size(px(11.)).text_color(rgb(MUTED)));
                 // Near the top so it is in view when asked from the context menu.
                 if self.confirm_delete {
-                    body =
-                        body.child(text("¿Eliminar este host de Keyward?").mt_3().text_sm())
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        button(
-                                            "cancel-delete",
-                                            "Cancelar",
-                                            Button::Secondary,
-                                            !self.saving,
-                                            &motion,
-                                            window,
-                                            cx,
-                                        )
-                                        .when(
-                                            !self.saving,
-                                            |button| {
-                                                button.on_activate(cx.listener(|this, _, _, cx| {
-                                                    this.cancel_delete(cx)
-                                                }))
-                                            },
-                                        ),
-                                    )
-                                    .child(
-                                        button(
-                                            "confirm-delete",
-                                            if self.saving {
-                                                "Eliminando…"
-                                            } else {
-                                                "Eliminar"
-                                            },
-                                            Button::Danger,
-                                            !self.saving,
-                                            &motion,
-                                            window,
-                                            cx,
-                                        )
-                                        .when(
-                                            !self.saving,
-                                            |button| {
-                                                button.on_activate(cx.listener(|this, _, _, cx| {
-                                                    this.delete_host(cx)
-                                                }))
-                                            },
-                                        ),
-                                    ),
-                            );
+                    let shown = motion.enter("delete-confirmation", window, cx);
+                    let actions = div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button(
+                                "cancel-delete",
+                                "Cancelar",
+                                Button::Secondary,
+                                !self.saving,
+                                &motion,
+                                window,
+                                cx,
+                            )
+                            .when(!self.saving, |button| {
+                                button.on_activate(
+                                    cx.listener(|this, _, _, cx| this.cancel_delete(cx)),
+                                )
+                            }),
+                        )
+                        .child(
+                            button(
+                                "confirm-delete",
+                                if self.saving {
+                                    "Eliminando…"
+                                } else {
+                                    "Eliminar"
+                                },
+                                Button::Danger,
+                                !self.saving,
+                                &motion,
+                                window,
+                                cx,
+                            )
+                            .when(!self.saving, |button| {
+                                button
+                                    .on_activate(cx.listener(|this, _, _, cx| this.delete_host(cx)))
+                            }),
+                        );
+                    body = body.child(
+                        div()
+                            .rise(shown)
+                            .mt_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(text("¿Eliminar este host de Keyward?").text_sm())
+                            .child(actions),
+                    );
                 }
                 body = body
                     .child(button("connect-host", if host.auth.is_some() { "Conectar" } else { "Configurar acceso" }, Button::Primary, !self.saving, &motion, window, cx)
@@ -942,13 +1000,21 @@ impl Render for Workspace {
                 }
                 inspector = inspector.child(body);
             }
-            layout = layout.child(inspector);
+            // The panel keeps its width while this clips it, so nothing reflows inside.
+            layout = layout.child(
+                div()
+                    .w(px(width))
+                    .flex_shrink_0()
+                    .min_h_0()
+                    .flex()
+                    .overflow_hidden()
+                    .child(inspector),
+            );
         }
         let chrome = WindowChrome::render(None, &motion, window, cx);
+        let menu = self.render_menu(&motion, window, cx);
         motion.finish(window);
-        root.child(chrome)
-            .child(layout)
-            .children(self.render_menu(window, cx))
+        root.child(chrome).child(layout).children(menu)
     }
 }
 
@@ -1010,9 +1076,10 @@ impl Workspace {
             )
             .child(methods);
         if editor.method == HostMethod::Identity {
-            for identity in &self.identities {
+            for (position, identity) in self.identities.iter().enumerate() {
                 let id = identity.id;
                 let selected = editor.identity == Some(id);
+                let shown = motion.enter_nth(("host-identity-in", id as u64), position, window, cx);
                 panel = panel.child(
                     motion
                         .surface(
@@ -1026,6 +1093,7 @@ impl Workspace {
                             window,
                             cx,
                         )
+                        .when(!self.saving, |row| row.rise(shown))
                         .flex()
                         .items_center()
                         .gap_2()
@@ -1082,7 +1150,8 @@ impl Workspace {
             );
         }
 
-        panel = panel.child(
+        let shown = motion.enter(("host-auth-body", editor.method as u64), window, cx);
+        let fields = div().rise(shown).flex().flex_col().gap_2().child(
             div()
                 .flex()
                 .flex_col()
@@ -1094,13 +1163,13 @@ impl Workspace {
                 )
                 .child(editor.username.clone()),
         );
-        match editor.method {
-            HostMethod::Agent => panel.child(
+        let fields = match editor.method {
+            HostMethod::Agent => fields.child(
                 text("Usa las claves disponibles en tu agente SSH.")
                     .text_xs()
                     .text_color(rgb(MUTED)),
             ),
-            HostMethod::Key => panel
+            HostMethod::Key => fields
                 .child(
                     button(
                         "host-choose-key",
@@ -1119,8 +1188,8 @@ impl Workspace {
                 )
                 .when_some(
                     editor.key.as_ref().and_then(|path| path.file_name()),
-                    |panel, name| {
-                        panel.child(
+                    |fields, name| {
+                        fields.child(
                             text(name.to_string_lossy().into_owned())
                                 .text_xs()
                                 .text_color(rgb(MUTED))
@@ -1128,7 +1197,8 @@ impl Workspace {
                         )
                     },
                 ),
-            HostMethod::Identity => panel,
-        }
+            HostMethod::Identity => fields,
+        };
+        panel.child(fields)
     }
 }

@@ -82,6 +82,8 @@ pub(crate) struct Workspace {
     pub(crate) identities: Vec<Identity>,
     pub(crate) identity_editor: Option<IdentityEditor>,
     pub(crate) selected: Option<i64>,
+    /// Last selected host, still drawn while the details panel closes.
+    pub(crate) inspected: Option<i64>,
     pub(crate) view: View,
     pub(crate) filter: Filter,
     pub(crate) sort_ascending: bool,
@@ -136,6 +138,7 @@ impl Workspace {
             identities,
             identity_editor: None,
             selected: None,
+            inspected: None,
             view: View::Hosts,
             filter: Filter::All,
             sort_ascending: true,
@@ -592,8 +595,9 @@ impl Workspace {
                 this.saving = false;
                 match result {
                     Ok(Change::Save(host)) => {
+                        let id = host.id;
                         this.dismiss_editor();
-                        this.selected = Some(host.id);
+                        this.selected = Some(id);
                         this.include_group(host.group.as_deref());
                         // Follow the host if it left the open group.
                         if this.group.is_some() {
@@ -609,6 +613,7 @@ impl Workspace {
                             this.message = Some("Host añadido".into());
                         }
                         this.reconcile_selection(cx);
+                        this.monitor_new_host(id, cx);
                     }
                     Ok(Change::Delete(id)) => {
                         this.hosts.retain(|host| host.id != id);

@@ -1,12 +1,12 @@
 //! Host groups: cards, navigation and their editor.
 use gpui::{
-    AppContext, Context, Div, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent, Window,
-    div, prelude::*, px, rgb,
+    AppContext, Context, Div, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent,
+    SharedString, Window, div, prelude::*, px, rgb,
 };
 
 use crate::{
     icons,
-    motion::{Activate, MotionFrame, Palette},
+    motion::{Activate, MotionFrame, Palette, Rise},
     text_field::TextField,
     ui::{Button, LINE, MUTED, button, text, tile},
     workspace::{Change, Editor, Workspace},
@@ -132,6 +132,8 @@ impl Workspace {
         for (position, (name, count)) in groups.into_iter().enumerate() {
             let target = name.clone();
             let menu_target = name.clone();
+            let key = SharedString::from(format!("group-in-{name}"));
+            let shown = motion.enter_nth(key, position, window, cx);
             cards = cards.child(
                 motion
                     .surface(
@@ -141,6 +143,7 @@ impl Workspace {
                         window,
                         cx,
                     )
+                    .rise(shown)
                     // Two fit beside the inspector at the minimum window width.
                     .w(px(164.))
                     .h(px(58.))
@@ -390,49 +393,53 @@ impl Workspace {
                     .on_activate(cx.listener(|this, _, _, cx| this.confirm_group_delete(true, cx))),
             );
         }
-        form.child(
-            text("¿Eliminar este grupo? Sus hosts se conservan sin grupo.")
-                .mt_3()
-                .text_sm(),
-        )
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    button(
-                        "keep-group",
-                        "Cancelar",
-                        Button::Secondary,
-                        enabled,
-                        motion,
-                        window,
-                        cx,
-                    )
-                    .when(enabled, |button| {
-                        button.on_activate(
-                            cx.listener(|this, _, _, cx| this.confirm_group_delete(false, cx)),
-                        )
-                    }),
+        let shown = motion.enter("group-delete-confirmation", window, cx);
+        let actions = div()
+            .flex()
+            .gap_2()
+            .child(
+                button(
+                    "keep-group",
+                    "Cancelar",
+                    Button::Secondary,
+                    enabled,
+                    motion,
+                    window,
+                    cx,
                 )
-                .child(
-                    button(
-                        "confirm-group-delete",
-                        if self.saving {
-                            "Eliminando…"
-                        } else {
-                            "Eliminar"
-                        },
-                        Button::Danger,
-                        enabled,
-                        motion,
-                        window,
-                        cx,
+                .when(enabled, |button| {
+                    button.on_activate(
+                        cx.listener(|this, _, _, cx| this.confirm_group_delete(false, cx)),
                     )
-                    .when(enabled, |button| {
-                        button.on_activate(cx.listener(|this, _, _, cx| this.delete_group(cx)))
-                    }),
-                ),
+                }),
+            )
+            .child(
+                button(
+                    "confirm-group-delete",
+                    if self.saving {
+                        "Eliminando…"
+                    } else {
+                        "Eliminar"
+                    },
+                    Button::Danger,
+                    enabled,
+                    motion,
+                    window,
+                    cx,
+                )
+                .when(enabled, |button| {
+                    button.on_activate(cx.listener(|this, _, _, cx| this.delete_group(cx)))
+                }),
+            );
+        form.child(
+            div()
+                .rise(shown)
+                .mt_3()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(text("¿Eliminar este grupo? Sus hosts se conservan sin grupo.").text_sm())
+                .child(actions),
         )
     }
 }

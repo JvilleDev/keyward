@@ -1,11 +1,12 @@
 use gpui::{
-    AppContext, Context, Div, Entity, Focusable, FontWeight, Window, div, prelude::*, px, rgb, svg,
+    AppContext, Context, Div, Entity, Focusable, FontWeight, SharedString, Window, div, prelude::*,
+    px, rgb, svg,
 };
 
 use crate::{
     icons,
     identities::PasswordUpdate,
-    motion::{Activate, MotionFrame, Palette},
+    motion::{Activate, MotionFrame, Palette, Rise},
     text_field::TextField,
     ui::{Button, button},
     workspace::{View, Workspace, valid_username},
@@ -140,7 +141,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        if self.identity_editor.is_some() {
+        if let Some(editor) = &self.identity_editor {
+            let key = format!("identity-form-{:?}", editor.id);
+            let shown = motion.enter(SharedString::from(key), window, cx);
             return div().flex_1().min_h_0().child(
                 div()
                     .id("identity-form-scroll")
@@ -148,14 +151,16 @@ impl Workspace {
                     .overflow_y_scroll()
                     .child(
                         self.render_identity_editor(motion, window, cx)
+                            .rise(shown)
                             .max_w(px(420.)),
                     ),
             );
         }
 
         let mut list = div().flex().flex_col().gap_2();
-        for identity in &self.identities {
+        for (position, identity) in self.identities.iter().enumerate() {
             let id = identity.id;
+            let shown = motion.enter_nth(("identity-in", id as u64), position, window, cx);
             list = list.child(
                 motion
                     .surface(
@@ -165,6 +170,7 @@ impl Workspace {
                         window,
                         cx,
                     )
+                    .rise(shown)
                     .flex()
                     .items_center()
                     .gap_3()
@@ -205,9 +211,11 @@ impl Workspace {
             );
         }
         if self.identities.is_empty() {
+            let shown = motion.enter("identities-empty", window, cx);
             list =
                 list.child(
                     div()
+                        .rise(shown)
                         .p_6()
                         .rounded_lg()
                         .border_1()
