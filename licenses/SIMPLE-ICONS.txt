@@ -1,0 +1,6 @@
+Los archivos de assets/os/, salvo windows.svg (dibujado para Keyward), proceden de
+Simple Icons 16.39.0 (https://github.com/simple-icons/simple-icons), publicado bajo
+CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/).
+
+Los logotipos y nombres son marcas de sus respectivos titulares. Keyward los usa
+solo para identificar el sistema operativo de un servidor.

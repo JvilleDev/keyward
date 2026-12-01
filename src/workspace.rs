@@ -1,0 +1,791 @@
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use gpui::{
+    App, AppContext, Context, Entity, FocusHandle, Focusable, KeyBinding, Menu, MenuItem,
+    PathPromptOptions, Window, actions,
+};
+
+use crate::{
+    group_ui::GroupEditor,
+    host_trust::TrustStore,
+    hosts::{Host, HostAuth, HostStore},
+    identities::Identity,
+    identity_ui::IdentityEditor,
+    monitor_ui::Monitor,
+    session_ui::Sessions,
+    text_field::{TextChanged, TextField},
+    vault::Vault,
+    window_chrome::WindowChrome,
+};
+
+actions!(
+    keyward,
+    [
+        NewHost,
+        FindHosts,
+        SaveHost,
+        Dismiss,
+        NextField,
+        PreviousField,
+        Quit
+    ]
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    Hosts,
+    Monitor,
+    Sessions,
+    Identities,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Filter {
+    All,
+    Managed,
+    OpenSsh,
+}
+
+pub(crate) struct Editor {
+    pub(crate) id: Option<i64>,
+    pub(crate) name: Entity<TextField>,
+    pub(crate) hostname: Entity<TextField>,
+    pub(crate) username: Entity<TextField>,
+    pub(crate) port: Entity<TextField>,
+    pub(crate) group: Entity<TextField>,
+    pub(crate) method: HostMethod,
+    pub(crate) identity: Option<i64>,
+    pub(crate) key: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostMethod {
+    Agent,
+    Identity,
+    Key,
+}
+
+pub(crate) struct Workspace {
+    pub(crate) store: Arc<Mutex<HostStore>>,
+    pub(crate) vault: Vault,
+    pub(crate) hosts: Vec<Host>,
+    pub(crate) groups: Vec<String>,
+    /// Group currently open in the inventory.
+    pub(crate) group: Option<String>,
+    pub(crate) group_editor: Option<GroupEditor>,
+    pub(crate) monitor: Monitor,
+    pub(crate) identities: Vec<Identity>,
+    pub(crate) identity_editor: Option<IdentityEditor>,
+    pub(crate) selected: Option<i64>,
+    pub(crate) view: View,
+    pub(crate) filter: Filter,
+    pub(crate) sort_ascending: bool,
+    pub(crate) search: Entity<TextField>,
+    pub(crate) focus: FocusHandle,
+    pub(crate) editor: Option<Editor>,
+    pub(crate) message: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) confirm_delete: bool,
+    pub(crate) saving: bool,
+    pub(crate) ssh: Sessions,
+}
+
+pub(crate) enum Change {
+    Save(Host),
+    Delete(i64),
+    SaveGroup {
+        original: Option<String>,
+        name: String,
+    },
+    DeleteGroup(String),
+}
+
+impl Workspace {
+    pub(crate) fn new(
+        store: HostStore,
+        hosts: Vec<Host>,
+        groups: Vec<String>,
+        identities: Vec<Identity>,
+        trust: TrustStore,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let selected = hosts.first().map(|host| host.id);
+        let search = cx.new(|cx| TextField::new("", "Buscar hosts…", cx));
+        cx.subscribe(&search, |workspace, _, _: &TextChanged, cx| {
+            workspace.reconcile_selection(cx);
+            cx.notify();
+        })
+        .detach();
+        Self {
+            vault: store.vault(),
+            store: Arc::new(Mutex::new(store)),
+            hosts,
+            groups,
+            group: None,
+            group_editor: None,
+            monitor: Monitor::default(),
+            identities,
+            identity_editor: None,
+            selected,
+            view: View::Hosts,
+            filter: Filter::All,
+            sort_ascending: true,
+            search,
+            focus: cx.focus_handle(),
+            editor: None,
+            message: None,
+            error: None,
+            confirm_delete: false,
+            saving: false,
+            ssh: Sessions::new(trust),
+        }
+    }
+
+    pub(crate) fn bind_keys(cx: &mut App) {
+        crate::text_field::bind_keys(cx);
+        crate::motion::bind_keys(cx);
+        crate::terminal::bind_keys(cx);
+        WindowChrome::bind_keys(cx);
+        cx.bind_keys([
+            KeyBinding::new("cmd-n", NewHost, None),
+            KeyBinding::new("cmd-k", FindHosts, None),
+            KeyBinding::new("cmd-s", SaveHost, None),
+            KeyBinding::new("escape", Dismiss, None),
+            KeyBinding::new("tab", NextField, None),
+            KeyBinding::new("shift-tab", PreviousField, None),
+            KeyBinding::new("cmd-q", Quit, None),
+        ]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &NewHost, cx| {
+            if let Some(window) = cx
+                .active_window()
+                .and_then(|handle| handle.downcast::<Self>())
+            {
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |workspace, window, cx| {
+                        workspace.action_new_host(&NewHost, window, cx);
+                    });
+                });
+            }
+        });
+        cx.on_action(|_: &FindHosts, cx| {
+            if let Some(window) = cx
+                .active_window()
+                .and_then(|handle| handle.downcast::<Self>())
+            {
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |workspace, window, cx| {
+                        workspace.action_find(&FindHosts, window, cx);
+                    });
+                });
+            }
+        });
+        cx.set_menus(vec![
+            Menu {
+                name: "Keyward".into(),
+                items: vec![MenuItem::action("Salir de Keyward", Quit)],
+            },
+            Menu {
+                name: "Hosts".into(),
+                items: vec![
+                    MenuItem::action("Nuevo host", NewHost),
+                    MenuItem::action("Buscar hosts", FindHosts),
+                ],
+            },
+            WindowChrome::menu(),
+        ]);
+    }
+
+    pub(crate) fn visible_hosts(&self, cx: &App) -> Vec<Host> {
+        if self.filter == Filter::OpenSsh {
+            return Vec::new();
+        }
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let mut matching: Vec<_> = self
+            .hosts
+            .iter()
+            .filter(|host| self.group.is_none() || host.group == self.group)
+            .filter(|host| {
+                query.is_empty()
+                    || [
+                        Some(host.name.as_str()),
+                        Some(host.hostname.as_str()),
+                        self.host_username(host),
+                        host.group.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|field| field.to_lowercase().contains(&query))
+                    || host.port.to_string().contains(&query)
+            })
+            .cloned()
+            .collect();
+        matching.sort_by_cached_key(|host| (host.name.to_lowercase(), host.id));
+        if !self.sort_ascending {
+            matching.reverse();
+        }
+        matching
+    }
+
+    pub(crate) fn selected_host(&self) -> Option<&Host> {
+        let id = self.selected?;
+        self.hosts.iter().find(|host| host.id == id)
+    }
+
+    pub(crate) fn identity(&self, id: i64) -> Option<&Identity> {
+        self.identities.iter().find(|identity| identity.id == id)
+    }
+
+    pub(crate) fn host_username<'a>(&'a self, host: &'a Host) -> Option<&'a str> {
+        match host.auth {
+            Some(HostAuth::Identity(id)) => {
+                self.identity(id).map(|identity| identity.username.as_str())
+            }
+            _ => host.username.as_deref(),
+        }
+    }
+
+    pub(crate) fn reconcile_selection(&mut self, cx: &App) {
+        let hosts = self.visible_hosts(cx);
+        let old = self.selected;
+        if !hosts.iter().any(|host| Some(host.id) == old) {
+            self.selected = hosts.first().map(|host| host.id);
+            self.confirm_delete = false;
+        }
+    }
+
+    pub(crate) fn switch_view(&mut self, view: View, cx: &mut Context<Self>) {
+        if self.saving || self.view == view {
+            return;
+        }
+        self.view = view;
+        self.dismiss_editor();
+        self.message = None;
+        if view == View::Monitor {
+            self.start_monitoring(cx);
+        } else {
+            self.stop_monitoring();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remember_system(
+        &mut self,
+        id: i64,
+        hostname: String,
+        port: u16,
+        system: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.store.clone();
+        let address = hostname.clone();
+        let task = cx.background_executor().spawn(async move {
+            let store = store.lock().ok()?;
+            store.set_os(id, &address, port, system).ok()
+        });
+        cx.spawn(async move |workspace, cx| {
+            if task.await != Some(true) {
+                return;
+            }
+            let _ =
+                workspace.update(cx, |this, cx| {
+                    if let Some(host) = this.hosts.iter_mut().find(|host| {
+                        host.id == id && host.hostname == hostname && host.port == port
+                    }) {
+                        host.os = Some(system.into());
+                        cx.notify();
+                    }
+                });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        if self.saving || self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        self.dismiss_editor();
+        self.reconcile_selection(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn select_host(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.selected = Some(id);
+        self.dismiss_editor();
+        self.message = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_sort(&mut self, cx: &mut Context<Self>) {
+        self.sort_ascending = !self.sort_ascending;
+        cx.notify();
+    }
+
+    pub(crate) fn new_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_editor(None, window, cx);
+    }
+
+    pub(crate) fn edit_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host) = self.selected_host().cloned() {
+            self.open_editor(Some(host), window, cx);
+        }
+    }
+
+    fn open_editor(&mut self, host: Option<Host>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.view = View::Hosts;
+        self.stop_monitoring();
+        if self.filter == Filter::OpenSsh {
+            self.filter = Filter::All;
+        }
+        self.dismiss_editor();
+        self.message = None;
+        let auth = host.as_ref().and_then(|host| host.auth.as_ref());
+        let editor = Editor {
+            id: host.as_ref().map(|host| host.id),
+            name: cx.new(|cx| {
+                TextField::new(
+                    host.as_ref()
+                        .map(|host| host.name.clone())
+                        .unwrap_or_default(),
+                    "p. ej. atlas-prod",
+                    cx,
+                )
+            }),
+            hostname: cx.new(|cx| {
+                TextField::new(
+                    host.as_ref()
+                        .map(|host| host.hostname.clone())
+                        .unwrap_or_default(),
+                    "servidor.example.net",
+                    cx,
+                )
+            }),
+            username: cx.new(|cx| {
+                TextField::new(
+                    host.as_ref()
+                        .and_then(|host| host.username.clone())
+                        .unwrap_or_default(),
+                    "Usuario de SSH",
+                    cx,
+                )
+            }),
+            port: cx.new(|cx| {
+                TextField::new(
+                    host.as_ref()
+                        .map(|host| host.port)
+                        .unwrap_or(22)
+                        .to_string(),
+                    "22",
+                    cx,
+                )
+            }),
+            group: cx.new(|cx| {
+                TextField::new(
+                    host.as_ref()
+                        .map_or_else(|| self.group.clone(), |host| host.group.clone())
+                        .unwrap_or_default(),
+                    "p. ej. Producción",
+                    cx,
+                )
+            }),
+            method: match auth {
+                Some(HostAuth::Identity(_)) => HostMethod::Identity,
+                Some(HostAuth::Key(_)) => HostMethod::Key,
+                _ => HostMethod::Agent,
+            },
+            identity: match auth {
+                Some(HostAuth::Identity(id)) => Some(*id),
+                _ => None,
+            },
+            key: match auth {
+                Some(HostAuth::Key(path)) => Some(path.clone()),
+                _ => None,
+            },
+        };
+        editor.name.read(cx).focus_handle(cx).focus(window);
+        self.editor = Some(editor);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_editor(&mut self) {
+        self.editor = None;
+        self.group_editor = None;
+        self.identity_editor = None;
+        self.confirm_delete = false;
+        self.error = None;
+    }
+
+    pub(crate) fn cancel_editor(&mut self, cx: &mut Context<Self>) {
+        if !self.saving {
+            if self.identity_editor.take().is_some() {
+                self.error = None;
+            } else {
+                self.dismiss_editor();
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_host_method(&mut self, method: HostMethod, cx: &mut Context<Self>) {
+        if !self.saving
+            && let Some(editor) = &mut self.editor
+        {
+            editor.method = method;
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_host_identity(&mut self, id: i64, cx: &mut Context<Self>) {
+        if !self.saving
+            && let Some(editor) = &mut self.editor
+        {
+            editor.identity = Some(id);
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn choose_host_key(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &self.editor else { return };
+        if self.saving {
+            return;
+        }
+        let editor_name = editor.name.clone();
+        let choice = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Elegir clave privada SSH".into()),
+        });
+        cx.spawn(async move |workspace, cx| {
+            if let Ok(Ok(Some(paths))) = choice.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = workspace.update(cx, |this, cx| {
+                    if !this.saving
+                        && let Some(editor) = &mut this.editor
+                        && editor.name == editor_name
+                    {
+                        editor.key = Some(path);
+                        this.error = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn save_host(&mut self, cx: &mut Context<Self>) {
+        if self.saving || self.identity_editor.is_some() {
+            return;
+        }
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        let read = |field: &Entity<TextField>| field.read(cx).value().trim().to_owned();
+        let values = validate_host(
+            editor.id,
+            read(&editor.name),
+            read(&editor.hostname),
+            read(&editor.username),
+            &read(&editor.port),
+            read(&editor.group),
+        )
+        .and_then(|mut host| {
+            host.auth = Some(match editor.method {
+                HostMethod::Agent => HostAuth::Agent,
+                HostMethod::Identity => {
+                    let id = editor
+                        .identity
+                        .filter(|id| self.identity(*id).is_some())
+                        .ok_or("Selecciona una identidad SSH.")?;
+                    HostAuth::Identity(id)
+                }
+                HostMethod::Key => HostAuth::Key(
+                    editor
+                        .key
+                        .clone()
+                        .ok_or("Elige el archivo de la clave privada.")?,
+                ),
+            });
+            if editor.method != HostMethod::Identity
+                && host
+                    .username
+                    .as_deref()
+                    .is_some_and(|name| !valid_username(name))
+            {
+                return Err("Escribe un usuario de SSH válido.");
+            }
+            Ok(host)
+        });
+        match values {
+            Ok(host) => self.apply_change(Change::Save(host), cx),
+            Err(message) => {
+                self.error = Some(message.into());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn request_delete(&mut self, cx: &mut Context<Self>) {
+        if !self.saving && self.selected.is_some() {
+            self.confirm_delete = true;
+            self.error = None;
+            self.message = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        if !self.saving {
+            self.confirm_delete = false;
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn delete_host(&mut self, cx: &mut Context<Self>) {
+        if !self.saving
+            && self.confirm_delete
+            && let Some(id) = self.selected
+        {
+            self.apply_change(Change::Delete(id), cx);
+        }
+    }
+
+    pub(crate) fn apply_change(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.saving = true;
+        self.error = None;
+        self.message = None;
+        cx.notify();
+
+        let store = self.store.clone();
+        let storage_task = cx.background_executor().spawn(async move {
+            let mut store = store
+                .lock()
+                .map_err(|_| "No se pudo acceder a la base local".to_owned())?;
+            change.persist(&mut store)
+        });
+        cx.spawn(async move |workspace, cx| {
+            let result = storage_task.await;
+            let _ = workspace.update(cx, |this, cx| {
+                this.saving = false;
+                match result {
+                    Ok(Change::Save(host)) => {
+                        this.dismiss_editor();
+                        this.selected = Some(host.id);
+                        if let Some(group) = &host.group
+                            && !this.groups.contains(group)
+                        {
+                            this.groups.push(group.clone());
+                            this.sort_groups();
+                        }
+                        // Follow the host if it left the open group.
+                        if this.group.is_some() {
+                            this.group = host.group.clone();
+                        }
+                        if let Some(existing) =
+                            this.hosts.iter_mut().find(|item| item.id == host.id)
+                        {
+                            *existing = host;
+                            this.message = Some("Cambios guardados".into());
+                        } else {
+                            this.hosts.push(host);
+                            this.message = Some("Host añadido".into());
+                        }
+                        this.reconcile_selection(cx);
+                    }
+                    Ok(Change::Delete(id)) => {
+                        this.hosts.retain(|host| host.id != id);
+                        this.dismiss_editor();
+                        this.reconcile_selection(cx);
+                        this.message = Some("Host eliminado".into());
+                    }
+                    Ok(Change::SaveGroup { original, name }) => {
+                        this.dismiss_editor();
+                        if let Some(original) = &original {
+                            this.groups.retain(|group| group != original);
+                            for host in &mut this.hosts {
+                                if host.group.as_ref() == Some(original) {
+                                    host.group = Some(name.clone());
+                                }
+                            }
+                        }
+                        this.groups.push(name.clone());
+                        this.sort_groups();
+                        if original.is_some() && this.group == original {
+                            this.group = Some(name);
+                        }
+                        this.reconcile_selection(cx);
+                        this.message = Some("Grupo guardado".into());
+                    }
+                    Ok(Change::DeleteGroup(name)) => {
+                        this.dismiss_editor();
+                        this.groups.retain(|group| *group != name);
+                        for host in &mut this.hosts {
+                            if host.group.as_ref() == Some(&name) {
+                                host.group = None;
+                            }
+                        }
+                        this.group = None;
+                        this.reconcile_selection(cx);
+                        this.message = Some("Grupo eliminado".into());
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("No se pudo guardar el cambio. {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sort_groups(&mut self) {
+        self.groups
+            .sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    }
+
+    pub(crate) fn action_new_host(
+        &mut self,
+        _: &NewHost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_host(window, cx);
+    }
+
+    pub(crate) fn action_find(
+        &mut self,
+        _: &FindHosts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving {
+            return;
+        }
+        self.switch_view(View::Hosts, cx);
+        if self.filter == Filter::OpenSsh {
+            self.set_filter(Filter::All, cx);
+        }
+        self.search.read(cx).focus_handle(cx).focus(window);
+    }
+
+    pub(crate) fn action_save(&mut self, _: &SaveHost, _: &mut Window, cx: &mut Context<Self>) {
+        if self.identity_editor.is_some() {
+            self.save_identity(cx);
+        } else if self.group_editor.is_some() {
+            self.save_group(cx);
+        } else {
+            self.save_host(cx);
+        }
+    }
+
+    pub(crate) fn action_escape(
+        &mut self,
+        _: &Dismiss,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_editor(cx);
+        if !self.saving {
+            self.focus.focus(window);
+        }
+    }
+
+    pub(crate) fn action_next(
+        &mut self,
+        _: &NextField,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        window.focus_next();
+    }
+
+    pub(crate) fn action_previous(
+        &mut self,
+        _: &PreviousField,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        window.focus_prev();
+    }
+}
+
+impl Change {
+    fn persist(self, store: &mut HostStore) -> Result<Self, String> {
+        let storage_error = |error: rusqlite::Error| error.to_string();
+        match self {
+            Self::Save(mut host) => {
+                store.save_host(&mut host).map_err(storage_error)?;
+                Ok(Self::Save(host))
+            }
+            Self::Delete(id) => {
+                store.delete(id).map_err(storage_error)?;
+                Ok(Self::Delete(id))
+            }
+            Self::SaveGroup { original, name } => {
+                store.save_group(original.as_deref(), &name)?;
+                Ok(Self::SaveGroup { original, name })
+            }
+            Self::DeleteGroup(name) => {
+                store.delete_group(&name).map_err(storage_error)?;
+                Ok(Self::DeleteGroup(name))
+            }
+        }
+    }
+}
+
+pub(crate) fn valid_username(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+fn validate_host(
+    id: Option<i64>,
+    name: String,
+    hostname: String,
+    username: String,
+    port: &str,
+    group: String,
+) -> Result<Host, &'static str> {
+    if name.is_empty() {
+        return Err("Escribe un nombre para identificar el host.");
+    }
+    if hostname.is_empty()
+        || hostname.starts_with('-')
+        || hostname
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        || hostname.contains(['/', '@', '\\'])
+    {
+        return Err("Escribe una dirección válida, sin espacios, protocolo ni usuario.");
+    }
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| port != 0)
+        .ok_or("El puerto debe ser un número entre 1 y 65535.")?;
+
+    Ok(Host {
+        id: id.unwrap_or_default(),
+        name,
+        hostname,
+        username: (!username.is_empty()).then_some(username),
+        port,
+        group: (!group.is_empty()).then_some(group),
+        auth: None,
+        os: None,
+    })
+}

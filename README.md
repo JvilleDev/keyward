@@ -1,0 +1,39 @@
+# Keyward
+
+Keyward es un proyecto local-first de gestión de hosts y conexiones SSH para macOS y Apple Silicon. La vista de inventario permite añadir, buscar, editar y eliminar hosts locales y abrir sesiones SSH en pestañas.
+
+## Conexiones SSH
+
+Al crear o editar un host, elige **Agente**, **Identidad** o **Clave** en Autenticación. **Conectar** usa la opción guardada. Los hosts de versiones anteriores requieren configurar el acceso una vez. Si la clave privada está cifrada, la sesión pide la frase de paso para desbloquearla.
+
+En **Identidades**, guarda un nombre, un usuario de SSH y una contraseña. Puedes asignar la misma identidad a varios hosts. Keyward cifra las contraseñas en una bóveda local, separada de los metadatos en SQLite. La clave de la bóveda se guarda en el directorio de Keyward con permisos privados de tu cuenta.
+
+Si ya tenías una identidad en el Llavero, edítala y vuelve a escribir su contraseña o pulsa **Importar del Llavero…** una sola vez. La importación puede mostrar un permiso de macOS. Las conexiones con la identidad guardada en Keyward leen directamente la bóveda local.
+
+El agente SSH se conecta mediante `SSH_AUTH_SOCK`. La terminal de Keyward emula VT y muestra la shell que ejecuta el servidor. Si el servidor configura un prompt como Starship, se verá en la terminal integrada.
+
+Keyward consulta `~/.ssh/known_hosts` en modo de solo lectura y guarda localmente las huellas que apruebes. Comprueba una huella nueva por un canal confiable antes de aceptarla. Las claves cambiadas y los certificados de servidor no admitidos bloquean la sesión. Las contraseñas, las claves privadas y las frases de paso no se guardan en SQLite.
+
+## Grupos y sistema
+
+**Nuevo grupo** crea un grupo, aunque todavía no tenga hosts. Al abrirlo solo ves sus hosts y puedes renombrarlo o eliminarlo; al eliminarlo, sus hosts se conservan sin grupo. Los grupos no se anidan.
+
+Tras el primer acceso correcto (por terminal o desde el monitor), Keyward ejecuta `uname -s && cat /etc/os-release || ver` en un canal aparte para mostrar el icono y el color del sistema. Se vuelve a detectar si cambias la dirección o el puerto.
+
+## Monitor
+
+La pantalla **Monitor** muestra CPU, memoria, swap, discos, carga, red y tiempo encendido de todos los hosts Linux, sin instalar nada en ellos. Solo consulta mientras está abierta: mantiene una conexión por host y lee cada 10 segundos.
+
+No pide confirmaciones. Un host con una huella sin verificar necesita una primera conexión desde **Hosts**, y las claves con frase de paso no se pueden monitorizar. Si falla la red, reintenta cada 30 segundos; si se rechaza la clave del servidor o las credenciales, se detiene hasta que pulses **Reintentar**, para no provocar un bloqueo por intentos fallidos.
+
+El inventario de OpenSSH, la apertura en Warp y la administración de claves SSH siguen pendientes.
+
+## Desarrollo
+
+Requiere Rust, Cargo y Xcode con el componente Metal Toolchain. Ejecuta `cargo run` para abrir la ventana inicial y `cargo test` para comprobar la persistencia local.
+
+Para instalar o actualizar la app, ejecuta `./scripts/install-macos.sh`. Compila en release, firma `Keyward.app` de forma ad hoc (solo para uso local) y reemplaza la que haya en `/Applications`.
+
+Los metadatos de los hosts se guardan en `~/Library/Application Support/Keyward/keyward.sqlite3`. La base almacena solo metadatos de conexión. Para probar la interfaz con una base separada, ejecuta `KEYWARD_DEV_DATA_DIR="$(mktemp -d)" cargo run`. Esta opción se aplica únicamente a compilaciones de desarrollo.
+
+El plan y las decisiones pendientes se gestionan con `bd list`. Los issues viven en una base Dolt local; `.beads/issues.jsonl` es una exportación, no una copia completa de dicha base.
