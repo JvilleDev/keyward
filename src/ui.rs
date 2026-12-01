@@ -661,7 +661,13 @@ impl Render for Workspace {
                 .child("⌘ N  Nuevo host"),
         );
         let mut layout = layout.child(main);
-        if hosts_view {
+        // The panel also holds the editors, which can open with no host selected.
+        if hosts_view
+            && (self.selected_host().is_some()
+                || self.editor.is_some()
+                || self.group_editor.is_some()
+                || self.identity_editor.is_some())
+        {
             let mut inspector = div()
                 .id("inspector")
                 .overflow_y_scroll()
@@ -935,28 +941,6 @@ impl Render for Workspace {
                     );
                 }
                 inspector = inspector.child(body);
-            } else {
-                inspector = inspector.child(
-                    div()
-                        .p_6()
-                        .pt_8()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_3()
-                        .child(icon(icons::SERVER, true))
-                        .child(
-                            text("Selecciona un host")
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(
-                            text("Sus datos de conexión aparecerán aquí.")
-                                .text_xs()
-                                .text_center()
-                                .text_color(rgb(MUTED)),
-                        ),
-                );
             }
             layout = layout.child(inspector);
         }

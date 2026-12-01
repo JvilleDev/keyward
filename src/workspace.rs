@@ -118,7 +118,6 @@ impl Workspace {
         trust: TrustStore,
         cx: &mut Context<Self>,
     ) -> Self {
-        let selected = hosts.first().map(|host| host.id);
         let search = cx.new(|cx| TextField::new("", "Buscar hosts…", cx));
         cx.subscribe(&search, |workspace, _, _: &TextChanged, cx| {
             workspace.reconcile_selection(cx);
@@ -136,7 +135,7 @@ impl Workspace {
             monitor: Monitor::default(),
             identities,
             identity_editor: None,
-            selected,
+            selected: None,
             view: View::Hosts,
             filter: Filter::All,
             sort_ascending: true,
@@ -257,10 +256,10 @@ impl Workspace {
     }
 
     pub(crate) fn reconcile_selection(&mut self, cx: &App) {
-        let hosts = self.visible_hosts(cx);
-        let old = self.selected;
-        if !hosts.iter().any(|host| Some(host.id) == old) {
-            self.selected = hosts.first().map(|host| host.id);
+        if let Some(id) = self.selected
+            && !self.visible_hosts(cx).iter().any(|host| host.id == id)
+        {
+            self.selected = None;
             self.confirm_delete = false;
         }
     }
@@ -740,6 +739,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // With nothing else to dismiss, Escape closes the host details.
+        if !self.saving
+            && self.view == View::Hosts
+            && self.editor.is_none()
+            && self.group_editor.is_none()
+            && self.identity_editor.is_none()
+            && !self.confirm_delete
+        {
+            self.selected = None;
+        }
         self.cancel_editor(cx);
         if !self.saving {
             self.focus.focus(window);
