@@ -1,18 +1,21 @@
 //! Reusable SSH identities: their list and the form in the side panel.
+use std::path::{Path, PathBuf};
+
 use gpui::{
-    AppContext, Context, Div, Entity, Focusable, FontWeight, Window, div, prelude::*, px, rgb,
+    AppContext, Context, Div, Entity, Focusable, FontWeight, PathPromptOptions, SharedString,
+    Window, div, prelude::*, px, rgb,
 };
 
 use crate::{
-    hosts::{Host, HostAuth},
+    hosts::Host,
     icons,
-    identities::{Identity, PasswordUpdate},
+    identities::{Identity, SecretUpdate, read_private_key},
     motion::{Activate, MotionFrame, Palette, Rise},
     text_field::TextField,
     theme::*,
-    ui::{Panel, SIDEBAR_WIDTH, column, page_header, row_palette, table, table_header},
+    ui::{Panel, SIDEBAR_WIDTH, column, home_path, page_header, row_palette, table, table_header},
     widgets::*,
-    workspace::{Change, Field, View, Workspace, valid_username},
+    workspace::{Change, Field, FormError, View, Workspace, valid_username},
 };
 
 pub(crate) struct IdentityEditor {
@@ -20,15 +23,21 @@ pub(crate) struct IdentityEditor {
     name: Entity<TextField>,
     username: Entity<TextField>,
     password: Entity<TextField>,
+    /// Logs in with a private key instead of a password.
+    uses_key: bool,
+    /// Key file picked to be imported on save.
+    key_file: Option<PathBuf>,
     confirm_delete: bool,
 }
 
-/// Whether the password is ready to use.
-fn password_badge(saved: bool) -> Div {
-    div().flex().child(if saved {
-        badge("Guardada", Tone::Ok, Some(icons::LOCK))
-    } else {
+/// What an identity logs in with, and whether it is ready.
+fn credential_badge(identity: &Identity) -> Div {
+    div().flex().child(if !identity.saved {
         badge("Pendiente", Tone::Warn, Some(icons::ALERT))
+    } else if identity.key.is_some() {
+        badge("Clave", Tone::Ok, Some(icons::KEY))
+    } else {
+        badge("Contraseña", Tone::Ok, Some(icons::LOCK))
     })
 }
 
@@ -46,12 +55,11 @@ impl Workspace {
         if id.is_some() && identity.is_none() {
             return;
         }
-        let password_hint = if identity.as_ref().is_some_and(|saved| saved.password_local) {
-            "Sin cambios"
-        } else if identity.is_some() {
-            "O escribe una contraseña nueva"
-        } else {
-            "Contraseña SSH"
+        let uses_key = identity.as_ref().is_some_and(|saved| saved.key.is_some());
+        let password_hint = match &identity {
+            Some(saved) if saved.saved && !uses_key => "Sin cambios",
+            Some(saved) if !saved.saved => "O escribe una contraseña nueva",
+            _ => "Contraseña SSH",
         };
         let name = identity
             .as_ref()
@@ -66,6 +74,8 @@ impl Workspace {
                 field
             }),
             password: cx.new(|cx| TextField::secret(password_hint, cx)),
+            uses_key,
+            key_file: None,
             confirm_delete: false,
         };
         editor.name.read(cx).focus_handle(cx).focus(window);
@@ -100,6 +110,49 @@ impl Workspace {
         }
     }
 
+    fn set_credential_kind(&mut self, uses_key: bool, cx: &mut Context<Self>) {
+        if !self.saving
+            && let Some(editor) = &mut self.identity_editor
+        {
+            editor.uses_key = uses_key;
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    fn choose_key_file(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &self.identity_editor else {
+            return;
+        };
+        if self.saving {
+            return;
+        }
+        let editor_name = editor.name.clone();
+        let choice = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Elegir clave privada SSH".into()),
+        });
+        cx.spawn(async move |workspace, cx| {
+            if let Ok(Ok(Some(paths))) = choice.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = workspace.update(cx, |this, cx| {
+                    if !this.saving
+                        && let Some(editor) = &mut this.identity_editor
+                        && editor.name == editor_name
+                    {
+                        editor.key_file = Some(path);
+                        this.error = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn save_identity_from(&mut self, import_keychain: bool, cx: &mut Context<Self>) {
         let Some(editor) = &self.identity_editor else {
             return;
@@ -109,15 +162,21 @@ impl Workspace {
         }
         let name = editor.name.read(cx).value().trim().to_owned();
         let username = editor.username.read(cx).value().trim().to_owned();
-        let has_password = !editor.password.read(cx).value().is_empty();
+        let uses_key = editor.uses_key && !import_keychain;
+        let key_file = uses_key.then(|| editor.key_file.clone()).flatten();
+        let has_password = !uses_key && !editor.password.read(cx).value().is_empty();
+        // Without a new secret, the saved one has to be of the chosen kind.
+        let kept = self.keeps_secret(editor, uses_key);
         let problem = if name.is_empty() {
             Some((Field::IdentityName, "Escribe un nombre para la identidad."))
         } else if !valid_username(&username) {
             Some((Field::IdentityUser, "Escribe un usuario de SSH válido."))
-        } else if !import_keychain && !has_password && !self.has_local_password(editor) {
-            Some((Field::Password, "Escribe la contraseña SSH."))
-        } else {
+        } else if import_keychain || has_password || key_file.is_some() || kept {
             None
+        } else if uses_key {
+            Some((Field::Key, "Elige el archivo de la clave privada."))
+        } else {
+            Some((Field::Password, "Escribe la contraseña SSH."))
         };
         if let Some((field, message)) = problem {
             self.reject(field, message, cx);
@@ -131,15 +190,30 @@ impl Workspace {
         cx.notify();
         let store = self.store.clone();
         let task = cx.background_executor().spawn(async move {
-            let update = match password.as_ref() {
-                Some(value) => PasswordUpdate::Entered(value.as_str()),
-                None if import_keychain => PasswordUpdate::ImportKeychain,
-                None => PasswordUpdate::Keep,
+            let key = match &key_file {
+                Some(path) => Some((
+                    path.file_name().map_or_else(
+                        || "clave privada".into(),
+                        |name| name.to_string_lossy().into_owned(),
+                    ),
+                    read_private_key(path).map_err(|error| (Some(Field::Key), error))?,
+                )),
+                None => None,
+            };
+            let update = match (&key, &password) {
+                (Some((name, content)), _) => SecretUpdate::Key {
+                    name,
+                    content: content.as_str(),
+                },
+                (None, Some(value)) => SecretUpdate::Password(value.as_str()),
+                (None, None) if import_keychain => SecretUpdate::ImportKeychain,
+                (None, None) => SecretUpdate::Keep,
             };
             store
                 .lock()
-                .map_err(|_| "No se pudo acceder a la base local.".to_string())?
+                .map_err(|_| (None, "No se pudo acceder a la base local.".to_string()))?
                 .save_identity(id, name, username, update)
+                .map_err(|error| (None, error))
         });
         cx.spawn(async move |workspace, cx| {
             let result = task.await;
@@ -163,7 +237,9 @@ impl Workspace {
                             this.announce(format!("Identidad «{name}» guardada"), cx);
                         }
                     }
-                    Err(error) => this.error = Some(error.into()),
+                    Err((field, message)) => {
+                        this.error = Some(FormError { field, message });
+                    }
                 }
                 cx.notify();
             });
@@ -171,18 +247,19 @@ impl Workspace {
         .detach();
     }
 
-    fn has_local_password(&self, editor: &IdentityEditor) -> bool {
+    /// Whether the identity being edited already has a saved secret of that kind.
+    fn keeps_secret(&self, editor: &IdentityEditor, uses_key: bool) -> bool {
         editor
             .id
             .and_then(|id| self.identity(id))
-            .is_some_and(|identity| identity.password_local)
+            .is_some_and(|identity| identity.saved && identity.key.is_some() == uses_key)
     }
 
     /// The hosts that log in with this identity.
     pub(crate) fn identity_hosts(&self, id: i64) -> impl Iterator<Item = &Host> {
-        self.hosts.iter().filter(
-            move |host| matches!(host.auth, Some(HostAuth::Identity(identity)) if identity == id),
-        )
+        self.hosts
+            .iter()
+            .filter(move |host| host.identity == Some(id))
     }
 
     pub(crate) fn render_identities(
@@ -218,7 +295,7 @@ impl Workspace {
                     empty(
                         icons::KEY,
                         "Sin identidades",
-                        "Una identidad guarda un usuario de SSH y su contraseña, cifrada en este Mac. Asígnala a tantos hosts como quieras.",
+                        "Una identidad guarda un usuario de SSH y su contraseña o clave privada, cifradas en este Mac. Asígnala a tantos hosts como quieras.",
                         action,
                     )
                     .rise(shown),
@@ -235,7 +312,7 @@ impl Workspace {
             table_header()
                 .child(div().flex_1().child("Identidad"))
                 .when(show_hosts, |row| row.child(column(96.).child("Hosts")))
-                .child(column(104.).child("Contraseña")),
+                .child(column(104.).child("Credencial")),
         );
         for (position, identity) in self.identities.clone().into_iter().enumerate() {
             if position > 0 {
@@ -248,7 +325,7 @@ impl Workspace {
         main.child(page_header(
             "Identidades",
             Some(self.identities.len()),
-            Some("Usuarios de SSH con su contraseña, cifrada en este Mac."),
+            Some("Usuarios de SSH con su contraseña o clave, cifradas en este Mac."),
             None,
             action,
         ))
@@ -335,7 +412,7 @@ impl Workspace {
                     ),
                 )
             })
-            .child(column(104.).child(password_badge(identity.password_local)))
+            .child(column(104.).child(credential_badge(identity)))
             .on_activate(cx.listener(move |this, _, window, cx| {
                 this.open_identity_editor(Some(id), window, cx)
             }))
@@ -411,6 +488,124 @@ impl Workspace {
         usage
     }
 
+    /// Password or private key.
+    fn render_credential_kind(
+        &self,
+        uses_key: bool,
+        motion: &MotionFrame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut options = div()
+            .flex()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(rgb(PRESSED));
+        for (id, title, key) in [
+            ("credential-password", "Contraseña", false),
+            ("credential-key", "Clave privada", true),
+        ] {
+            let active = uses_key == key;
+            let fill = if active { SURFACE } else { PRESSED };
+            options = options.child(
+                motion
+                    .surface(
+                        id,
+                        Palette::new(fill, if active { SURFACE } else { 0xdfe3ea }, 0xd6dbe4),
+                        !self.saving,
+                        window,
+                        cx,
+                    )
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(26.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(rgb(if active { LINE } else { fill }))
+                    .text_size(px(12.5))
+                    .text_color(rgb(if active { INK } else { INK2 }))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .cursor_pointer()
+                    .child(title)
+                    .on_activate(
+                        cx.listener(move |this, _, _, cx| this.set_credential_kind(key, cx)),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(label("Credencial"))
+            .child(options)
+    }
+
+    /// The key file to import, or the one already saved.
+    fn render_key_file(
+        &self,
+        chosen: Option<&Path>,
+        saved: Option<&str>,
+        motion: &MotionFrame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let error = self.error_for(Field::Key);
+        let invalid = error.is_some();
+        let (name, empty): (SharedString, bool) = match (chosen, saved) {
+            (Some(path), _) => (home_path(path).into(), false),
+            (None, Some(saved)) => (format!("{saved} · guardada").into(), false),
+            (None, None) => ("Ningún archivo elegido".into(), true),
+        };
+        let picker = div()
+            .h(px(34.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .pl(px(10.))
+            .pr_1()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(if invalid { DANGER } else { LINE_STRONG }))
+            .bg(rgb(SURFACE))
+            .when(invalid, |picker| picker.shadow(halo(DANGER)))
+            .child(glyph(icons::FILE_KEY, 15., INK3))
+            .child(
+                text(name)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .when(!empty, |name| name.font_family(MONO))
+                    .text_color(rgb(if empty { INK3 } else { INK })),
+            )
+            .child(
+                button(
+                    "identity-choose-key",
+                    if empty { "Elegir…" } else { "Cambiar…" },
+                    Kind::Secondary,
+                )
+                .small()
+                .enabled(!self.saving)
+                .run(motion, window, cx, |this, _, cx| this.choose_key_file(cx)),
+            );
+        field(
+            "Archivo de la clave",
+            false,
+            picker,
+            Some(
+                "Keyward guarda una copia cifrada. Si tiene frase de paso, se pedirá al conectar y no se guarda.",
+            ),
+            error,
+        )
+    }
+
     /// The identity form, opened from Identities or from the host editor.
     pub(crate) fn identity_panel(
         &mut self,
@@ -425,9 +620,10 @@ impl Workspace {
             editor.username.clone(),
             editor.password.clone(),
         );
-        let local = self.has_local_password(editor);
+        let (uses_key, key_file) = (editor.uses_key, editor.key_file.clone());
+        let kept = self.keeps_secret(editor, uses_key);
         let saved = id.and_then(|id| self.identity(id)).cloned();
-        let legacy = saved.is_some() && !local;
+        let legacy = saved.as_ref().is_some_and(|identity| !identity.saved);
         let enabled = !self.saving;
         // Set while the form sits on top of a host being edited.
         let host = self.editor.as_ref().map(|editor| {
@@ -450,7 +646,7 @@ impl Workspace {
                 format!("Al crearla quedará asignada a {target}. Los demás cambios del host se conservan."),
             ));
         }
-        if legacy {
+        if legacy && !uses_key {
             let import = button(
                 "import-keychain-identity",
                 "Importar del Llavero…",
@@ -493,12 +689,20 @@ impl Workspace {
                 None,
                 cx,
             ))
-            .child(self.text_input(
+            .child(self.render_credential_kind(uses_key, motion, window, cx));
+        body = body.child(if uses_key {
+            let saved_name = saved
+                .as_ref()
+                .filter(|_| kept)
+                .and_then(|identity| identity.key.as_deref());
+            self.render_key_file(key_file.as_deref(), saved_name, motion, window, cx)
+        } else {
+            self.text_input(
                 "Contraseña",
                 false,
                 &password,
                 Field::Password,
-                if local {
+                if kept {
                     Some("Déjala vacía para conservar la guardada.")
                 } else if legacy {
                     None
@@ -506,21 +710,27 @@ impl Workspace {
                     Some("Se cifra antes de guardarse.")
                 },
                 cx,
-            ));
+            )
+        });
         if let Some(identity) = &saved {
             let usage = self.render_identity_usage(identity.id, motion, window, cx);
             body = body.child(usage);
             let uses = self.identity_hosts(identity.id).count();
             if confirming {
-                let (question, consequence) = if identity.password_local {
-                    (
-                        format!("¿Eliminar «{}» y su contraseña?", identity.name),
-                        "La contraseña se borra de la bóveda local. No se puede deshacer.",
-                    )
-                } else {
+                let (question, consequence) = if !identity.saved {
                     (
                         format!("¿Eliminar «{}»?", identity.name),
                         "No se puede deshacer.",
+                    )
+                } else if identity.key.is_some() {
+                    (
+                        format!("¿Eliminar «{}» y su clave?", identity.name),
+                        "La copia de la clave se borra de la bóveda local; tu archivo original no se toca. No se puede deshacer.",
+                    )
+                } else {
+                    (
+                        format!("¿Eliminar «{}» y su contraseña?", identity.name),
+                        "La contraseña se borra de la bóveda local. No se puede deshacer.",
                     )
                 };
                 let shown = motion.enter("identity-delete-confirmation", window, cx);
@@ -575,8 +785,9 @@ impl Workspace {
                         .gap(px(6.))
                         .child(div().flex().child(delete))
                         .when(uses > 0, |column| {
+                            let users = if uses == 1 { "use" } else { "usen" };
                             column.child(paragraph(format!(
-                                "No se puede eliminar mientras la usen {}. Cambia antes su acceso.",
+                                "No se puede eliminar mientras la {users} {}. Cambia antes su identidad.",
                                 host_count(uses)
                             )))
                         }),
@@ -590,7 +801,7 @@ impl Workspace {
                     .child(glyph(icons::LOCK, 14., INK3))
                     .child(
                         paragraph(
-                            "Keyward cifra la contraseña en su bóveda local. No sale de este Mac.",
+                            "Keyward cifra la credencial en su bóveda local. No sale de este Mac.",
                         )
                         .flex_1()
                         .min_w_0()

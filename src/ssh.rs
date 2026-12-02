@@ -2,7 +2,6 @@
 //! and explicit host-key challenges cross the bounded UI queues.
 use std::{
     fmt,
-    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -34,13 +33,14 @@ pub(crate) const PROBE_LIMIT: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub(crate) enum Auth {
-    Agent,
-    Password(Password),
-    Key(PathBuf),
+    Password(Secret),
+    /// The text of a private key.
+    Key(Secret),
 }
 
+/// Where a secret is read from when the login needs it.
 #[derive(Clone)]
-pub(crate) enum Password {
+pub(crate) enum Secret {
     Local {
         vault: Vault,
         account: String,
@@ -315,17 +315,7 @@ async fn authenticate(
 ) -> Result<(), String> {
     let accepted = match auth {
         Auth::Password(source) => {
-            let password = match source {
-                Password::Local { vault, account } => {
-                    tokio::task::spawn_blocking(move || vault.load(&account))
-                        .await
-                        .map_err(|error| {
-                            format!("No se pudo leer la contraseña local. {error}")
-                        })??
-                }
-                #[cfg(test)]
-                Password::Test(password) => password,
-            };
+            let password = reveal(source).await?;
             timed(
                 "No se pudo autenticar con contraseña",
                 handle.authenticate_password(username, password.as_str()),
@@ -333,8 +323,8 @@ async fn authenticate(
             .await?
             .success()
         }
-        Auth::Key(path) => {
-            let key = load_private_key(path, events).await?;
+        Auth::Key(source) => {
+            let key = unlock_private_key(reveal(source).await?, events).await?;
             let hash = timed(
                 "No se pudo negociar la firma RSA",
                 handle.best_supported_rsa_hash(),
@@ -351,65 +341,6 @@ async fn authenticate(
             .await?
             .success()
         }
-        Auth::Agent => {
-            let mut agent = timed(
-                "No se pudo conectar al agente SSH",
-                keys::agent::client::AgentClient::connect_env(),
-            )
-            .await?;
-            if let Some(binding) = handle.agent_session_binding() {
-                timed(
-                    "El agente SSH rechazó la identidad del servidor",
-                    agent.bind_session(binding, false),
-                )
-                .await?;
-            }
-            let identities = timed(
-                "No se pudieron consultar las claves del agente SSH",
-                agent.request_identities(),
-            )
-            .await?;
-            let hash = timed(
-                "No se pudo negociar la firma RSA",
-                handle.best_supported_rsa_hash(),
-            )
-            .await?
-            .flatten();
-            let mut accepted = false;
-            for identity in identities {
-                let result = match identity {
-                    keys::agent::AgentIdentity::PublicKey { key, .. } => {
-                        timed(
-                            "Falló la autenticación con el agente SSH",
-                            handle.authenticate_publickey_with(
-                                username.clone(),
-                                key,
-                                hash,
-                                &mut agent,
-                            ),
-                        )
-                        .await?
-                    }
-                    keys::agent::AgentIdentity::Certificate { certificate, .. } => {
-                        timed(
-                            "Falló la autenticación con el certificado SSH",
-                            handle.authenticate_certificate_with(
-                                username.clone(),
-                                certificate,
-                                hash,
-                                &mut agent,
-                            ),
-                        )
-                        .await?
-                    }
-                };
-                if result.success() {
-                    accepted = true;
-                    break;
-                }
-            }
-            accepted
-        }
     };
     if accepted {
         Ok(())
@@ -418,13 +349,27 @@ async fn authenticate(
     }
 }
 
-async fn load_private_key(
-    path: PathBuf,
+/// Takes a secret out of the vault, away from the transport threads.
+async fn reveal(source: Secret) -> Result<Zeroizing<String>, String> {
+    match source {
+        Secret::Local { vault, account } => {
+            tokio::task::spawn_blocking(move || vault.load(&account))
+                .await
+                .map_err(|error| format!("No se pudo leer la credencial local. {error}"))?
+        }
+        #[cfg(test)]
+        Secret::Test(secret) => Ok(secret),
+    }
+}
+
+/// Decodes a private key, asking for its passphrase when it has one.
+async fn unlock_private_key(
+    text: Zeroizing<String>,
     events: &mpsc::Sender<Event>,
 ) -> Result<keys::PrivateKey, String> {
-    let attempt_path = path.clone();
+    let attempt = text.clone();
     let read_error = |error| format!("No se pudo leer la clave privada: {error}");
-    let initial = tokio::task::spawn_blocking(move || keys::load_secret_key(attempt_path, None))
+    let initial = tokio::task::spawn_blocking(move || keys::decode_secret_key(&attempt, None))
         .await
         .map_err(read_error)?;
     let key = if matches!(initial, Err(keys::Error::KeyIsEncrypted)) {
@@ -440,7 +385,7 @@ async fn load_private_key(
             .ok()
             .flatten()
             .ok_or("Se canceló el desbloqueo de la clave.")?;
-        tokio::task::spawn_blocking(move || keys::load_secret_key(path, Some(secret.as_str())))
+        tokio::task::spawn_blocking(move || keys::decode_secret_key(&text, Some(secret.as_str())))
             .await
             .map_err(read_error)?
     } else {
@@ -723,7 +668,10 @@ mod tests {
     use super::*;
     use crate::monitor::{self, Update};
     use russh::{ChannelId, Pty, server};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     struct Fixture {
         directory: PathBuf,
@@ -932,7 +880,7 @@ mod tests {
         }
     }
     fn password() -> Auth {
-        Auth::Password(Password::Test(Zeroizing::new("test-password".into())))
+        Auth::Password(Secret::Test(Zeroizing::new("test-password".into())))
     }
 
     #[tokio::test]
@@ -1044,7 +992,7 @@ mod tests {
     async fn monitor_stops_after_rejected_credentials() {
         let fixture = Fixture::new(false).await;
         fixture.remember_server();
-        let wrong = Auth::Password(Password::Test(Zeroizing::new("wrong".into())));
+        let wrong = Auth::Password(Secret::Test(Zeroizing::new("wrong".into())));
         let (_watch, mut updates) = monitor::start(fixture.target(wrong), fixture.trust()).unwrap();
         assert!(matches!(
             update(&mut updates).await,
@@ -1140,12 +1088,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticates_with_private_key_file() {
+    async fn authenticates_with_a_private_key() {
         let fixture = Fixture::new(false).await;
-        let path = fixture.directory.join("identity");
         let encoded = test_key(3).to_openssh(Default::default()).unwrap();
-        std::fs::write(&path, encoded.as_bytes()).unwrap();
-        let mut session = fixture.start(Auth::Key(path));
+        let mut session =
+            fixture.start(Auth::Key(Secret::Test(Zeroizing::new(encoded.to_string()))));
         approve(&mut session).await;
         assert!(matches!(event(&mut session).await, Event::Connected));
         session.commands.send(Command::Close).await.unwrap();
@@ -1158,7 +1105,6 @@ mod tests {
         use keys::ssh_key::{Cipher, Kdf};
 
         let fixture = Fixture::new(false).await;
-        let path = fixture.directory.join("encrypted-identity");
         let phrase = "test-passphrase";
         let key = test_key(3)
             .encrypt_with(
@@ -1171,12 +1117,9 @@ mod tests {
                 phrase,
             )
             .unwrap();
-        std::fs::write(
-            &path,
-            key.to_openssh(Default::default()).unwrap().as_bytes(),
-        )
-        .unwrap();
-        let mut session = fixture.start(Auth::Key(path));
+        let encoded = key.to_openssh(Default::default()).unwrap();
+        let mut session =
+            fixture.start(Auth::Key(Secret::Test(Zeroizing::new(encoded.to_string()))));
         approve(&mut session).await;
         let Event::Passphrase(reply) = event(&mut session).await else {
             panic!("expected encrypted key challenge");

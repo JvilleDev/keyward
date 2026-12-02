@@ -1,28 +1,21 @@
 //! Local metadata only. Secrets must never be stored here.
 use rusqlite::{Connection, OptionalExtension, Result, params};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::{
-    identities::{self, Identity, PasswordUpdate},
+    identities::{self, Identity, SecretUpdate},
     vault::Vault,
 };
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum HostAuth {
-    Agent,
-    Identity(i64),
-    Key(PathBuf),
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host {
     pub id: i64,
     pub name: String,
     pub hostname: String,
-    pub username: Option<String>,
     pub port: u16,
     pub group: Option<String>,
-    pub(crate) auth: Option<HostAuth>,
+    /// The identity it logs in with.
+    pub(crate) identity: Option<i64>,
     /// Detected after a login; see `system::lookup`.
     pub(crate) os: Option<String>,
 }
@@ -97,44 +90,35 @@ impl HostStore {
                 [],
             )?;
         }
+        let has_key_column: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('identities') WHERE name = 'key_name')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_key_column {
+            transaction.execute("ALTER TABLE identities ADD COLUMN key_name TEXT", [])?;
+        }
         transaction.commit()?;
         Ok(Self(connection, vault))
     }
 
     pub fn list(&self) -> Result<Vec<Host>> {
+        // Rows of the retired agent and loose key methods are left alone; those
+        // hosts show as unconfigured until they get an identity.
         let mut statement = self.0.prepare(
-            "SELECT h.id, h.name, h.hostname, h.username, h.port, h.group_name,
-                    a.method, a.identity_id, a.key_path, h.os
-               FROM hosts h LEFT JOIN host_auth a ON h.id = a.host_id
+            "SELECT h.id, h.name, h.hostname, h.port, h.group_name, a.identity_id, h.os
+               FROM hosts h LEFT JOIN host_auth a ON h.id = a.host_id AND a.method = 'identity'
               ORDER BY h.name COLLATE NOCASE, h.id",
         )?;
         let rows = statement.query_map([], |row| {
-            let auth = match row.get::<_, Option<String>>(6)?.as_deref() {
-                None => None,
-                Some("agent") => Some(HostAuth::Agent),
-                Some("identity") => Some(HostAuth::Identity(row.get(7)?)),
-                Some("key") => {
-                    let bytes = row.get::<_, Vec<u8>>(8)?;
-                    #[cfg(unix)]
-                    let path = {
-                        use std::os::unix::ffi::OsStringExt;
-                        PathBuf::from(std::ffi::OsString::from_vec(bytes))
-                    };
-                    #[cfg(not(unix))]
-                    let path = PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
-                    Some(HostAuth::Key(path))
-                }
-                Some(_) => return Err(rusqlite::Error::InvalidQuery),
-            };
             Ok(Host {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 hostname: row.get(2)?,
-                username: row.get(3)?,
-                port: row.get(4)?,
-                group: row.get(5)?,
-                auth,
-                os: row.get(9)?,
+                port: row.get(3)?,
+                group: row.get(4)?,
+                identity: row.get(5)?,
+                os: row.get(6)?,
             })
         })?;
         rows.collect()
@@ -159,25 +143,18 @@ impl HostStore {
                 }
             }
         }
-        let values = params![
-            host.name,
-            host.hostname,
-            host.username,
-            host.port,
-            host.group
-        ];
         let id = if host.id == 0 {
             transaction.execute(
-                "INSERT INTO hosts (name, hostname, username, port, group_name) VALUES (?1, ?2, ?3, ?4, ?5)",
-                values,
+                "INSERT INTO hosts (name, hostname, port, group_name) VALUES (?1, ?2, ?3, ?4)",
+                params![host.name, host.hostname, host.port, host.group],
             )?;
             transaction.last_insert_rowid()
         } else {
             let changed = transaction.execute(
                 // A different endpoint may run a different system.
-                "UPDATE hosts SET name = ?1, hostname = ?2, username = ?3, port = ?4, group_name = ?5,
-                    os = CASE WHEN hostname = ?2 AND port = ?4 THEN os END WHERE id = ?6",
-                params![host.name, host.hostname, host.username, host.port, host.group, host.id],
+                "UPDATE hosts SET name = ?1, hostname = ?2, port = ?3, group_name = ?4,
+                    os = CASE WHEN hostname = ?2 AND port = ?3 THEN os END WHERE id = ?5",
+                params![host.name, host.hostname, host.port, host.group, host.id],
             )?;
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -185,20 +162,19 @@ impl HostStore {
             host.id
         };
 
-        if let Some(auth) = &host.auth {
-            let (method, identity_id, key_path) = match auth {
-                HostAuth::Agent => ("agent", None, None),
-                HostAuth::Identity(id) => ("identity", Some(*id), None),
-                HostAuth::Key(path) => ("key", None, Some(path.as_os_str().as_encoded_bytes())),
-            };
+        if let Some(identity) = host.identity {
             transaction.execute(
-                "INSERT INTO host_auth (host_id, method, identity_id, key_path) VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO host_auth (host_id, method, identity_id) VALUES (?1, 'identity', ?2)
                  ON CONFLICT(host_id) DO UPDATE SET method = excluded.method,
-                    identity_id = excluded.identity_id, key_path = excluded.key_path",
-                params![id, method, identity_id, key_path],
+                    identity_id = excluded.identity_id, key_path = NULL",
+                params![id, identity],
             )?;
         } else {
-            transaction.execute("DELETE FROM host_auth WHERE host_id = ?1", [id])?;
+            // A retired method stays on record: moving a host must not erase it.
+            transaction.execute(
+                "DELETE FROM host_auth WHERE host_id = ?1 AND method = 'identity'",
+                [id],
+            )?;
         }
         let os =
             transaction.query_row("SELECT os FROM hosts WHERE id = ?1", [id], |row| row.get(0))?;
@@ -293,15 +269,17 @@ impl HostStore {
 
     pub(crate) fn list_identities(&self) -> Result<Vec<Identity>> {
         let mut statement = self.0.prepare(
-            "SELECT id, name, username, password_ref, password_local FROM identities ORDER BY name COLLATE NOCASE, id",
+            "SELECT id, name, username, password_ref, password_local, key_name
+               FROM identities ORDER BY name COLLATE NOCASE, id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(Identity {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 username: row.get(2)?,
-                password_ref: row.get(3)?,
-                password_local: row.get(4)?,
+                secret_ref: row.get(3)?,
+                saved: row.get(4)?,
+                key: row.get(5)?,
             })
         })?;
         rows.collect()
@@ -312,7 +290,7 @@ impl HostStore {
         id: Option<i64>,
         name: String,
         username: String,
-        password_update: PasswordUpdate<'_>,
+        update: SecretUpdate<'_>,
     ) -> Result<Identity, String> {
         let storage_error =
             |error| format!("No se pudo guardar la identidad en la base local. {error}");
@@ -320,13 +298,14 @@ impl HostStore {
             .0
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(storage_error)?;
-        let previous: Option<(String, bool)> = if let Some(id) = id {
+        let previous: Option<(String, bool, Option<String>)> = if let Some(id) = id {
             Some(
                 transaction
                     .query_row(
-                        "SELECT password_ref, password_local FROM identities WHERE id = ?1",
+                        "SELECT password_ref, password_local, key_name FROM identities
+                          WHERE id = ?1",
                         [id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()
                     .map_err(storage_error)?
@@ -335,42 +314,48 @@ impl HostStore {
         } else {
             None
         };
-        let imported = if matches!(password_update, PasswordUpdate::ImportKeychain) {
+        let imported = if matches!(update, SecretUpdate::ImportKeychain) {
             let reference = previous
                 .as_ref()
-                .filter(|(_, local)| !local)
+                .filter(|(_, saved, _)| !saved)
                 .ok_or("La identidad ya no necesita importarse.")?;
             Some(identities::import_keychain_password(&reference.0)?)
         } else {
             None
         };
-        let password = match password_update {
-            PasswordUpdate::Entered(value) => Some(value),
-            _ => imported.as_deref().map(String::as_str),
+        // The new secret, if any, and the key file it came from.
+        let (secret, key) = match update {
+            SecretUpdate::Password(value) => (Some(value), None),
+            SecretUpdate::Key { name, content } => (Some(content), Some(name.to_owned())),
+            SecretUpdate::ImportKeychain => (imported.as_deref().map(String::as_str), None),
+            SecretUpdate::Keep => (None, previous.as_ref().and_then(|(_, _, key)| key.clone())),
         };
-        let password_local =
-            password.is_some() || previous.as_ref().is_some_and(|(_, local)| *local);
-        let password_ref: String = if password.is_some() {
+        let saved = secret.is_some() || previous.as_ref().is_some_and(|(_, saved, _)| *saved);
+        let secret_ref: String = if secret.is_some() {
             transaction
                 .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
                 .map_err(storage_error)?
         } else {
             previous
                 .as_ref()
-                .map(|(reference, _)| reference.clone())
-                .ok_or("Escribe la contraseña SSH.")?
+                .map(|(reference, _, _)| reference.clone())
+                .ok_or("Falta la contraseña o la clave privada.")?
         };
         let id = if let Some(id) = id {
-            transaction.execute(
-                "UPDATE identities SET name = ?1, username = ?2, password_ref = ?3, password_local = ?4 WHERE id = ?5",
-                params![name, username, password_ref, password_local, id],
-            ).map_err(storage_error)?;
+            transaction
+                .execute(
+                    "UPDATE identities SET name = ?1, username = ?2, password_ref = ?3,
+                        password_local = ?4, key_name = ?5 WHERE id = ?6",
+                    params![name, username, secret_ref, saved, key, id],
+                )
+                .map_err(storage_error)?;
             id
         } else {
             transaction
                 .execute(
-                    "INSERT INTO identities (name, username, password_ref, password_local) VALUES (?1, ?2, ?3, ?4)",
-                    params![name, username, password_ref, password_local],
+                    "INSERT INTO identities (name, username, password_ref, password_local, key_name)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![name, username, secret_ref, saved, key],
                 )
                 .map_err(storage_error)?;
             transaction.last_insert_rowid()
@@ -378,17 +363,17 @@ impl HostStore {
 
         // Publish a new encrypted record before changing the SQLite reference.
         // A failed update leaves the previous credential intact.
-        if let Some(password) = password {
-            self.1.save(&password_ref, password)?;
+        if let Some(secret) = secret {
+            self.1.save(&secret_ref, secret)?;
         }
         if let Err(error) = transaction.commit() {
-            if password.is_some() {
-                self.1.discard(&password_ref);
+            if secret.is_some() {
+                self.1.discard(&secret_ref);
             }
             return Err(storage_error(error));
         }
-        if password.is_some()
-            && let Some((old_ref, true)) = previous
+        if secret.is_some()
+            && let Some((old_ref, true, _)) = previous
         {
             self.1.discard(&old_ref);
         }
@@ -396,12 +381,13 @@ impl HostStore {
             id,
             name,
             username,
-            password_ref,
-            password_local,
+            secret_ref,
+            saved,
+            key,
         })
     }
 
-    /// Removes an identity that no host uses, together with its password in the vault.
+    /// Removes an identity that no host uses, together with its secret in the vault.
     pub(crate) fn delete_identity(&mut self, id: i64) -> Result<(), String> {
         let storage_error = |error: rusqlite::Error| error.to_string();
         let transaction = self
@@ -418,7 +404,7 @@ impl HostStore {
         if used {
             return Err("Hay hosts que usan esta identidad.".into());
         }
-        let (password_ref, password_local): (String, bool) = transaction
+        let (secret_ref, saved): (String, bool) = transaction
             .query_row(
                 "DELETE FROM identities WHERE id = ?1 RETURNING password_ref, password_local",
                 [id],
@@ -428,9 +414,9 @@ impl HostStore {
             .map_err(storage_error)?
             .ok_or("La identidad ya no existe.")?;
         transaction.commit().map_err(storage_error)?;
-        // Only after the commit, so a failure never leaves an identity without its password.
-        if password_local {
-            self.1.discard(&password_ref);
+        // Only after the commit, so a failure never leaves an identity without its secret.
+        if saved {
+            self.1.discard(&secret_ref);
         }
         Ok(())
     }
@@ -445,10 +431,9 @@ mod tests {
             id: 0,
             name: "Servidor".into(),
             hostname: "example.org".into(),
-            username: Some("admin".into()),
             port: 2222,
             group: None,
-            auth: Some(HostAuth::Agent),
+            identity: None,
             os: None,
         }
     }
@@ -579,7 +564,7 @@ mod tests {
         let mut store = HostStore::initialize(connection, Vault::new(Path::new("."))).unwrap();
         let old = &store.list().unwrap()[0];
         assert_eq!(old.group, None);
-        assert_eq!(old.auth, None);
+        assert_eq!(old.identity, None);
         assert_eq!(old.os, None);
         assert!(store.list_groups().unwrap().is_empty());
 
@@ -589,7 +574,6 @@ mod tests {
         };
         store.save_host(&mut updated).unwrap();
         updated.group = Some("staging".into());
-        updated.auth = Some(HostAuth::Key("/test/ssh_key".into()));
         store.save_host(&mut updated).unwrap();
         let saved = store
             .list()
@@ -600,6 +584,75 @@ mod tests {
         assert_eq!(saved, updated);
         store.delete(updated.id).unwrap();
         assert!(store.delete(updated.id).is_err());
+    }
+
+    #[test]
+    fn retired_access_methods_show_as_unconfigured_without_being_erased() {
+        let mut store = store();
+        let mut saved = host();
+        store.save_host(&mut saved).unwrap();
+        store
+            .0
+            .execute(
+                "INSERT INTO host_auth (host_id, method, key_path) VALUES (?1, 'key', x'2f6b')",
+                [saved.id],
+            )
+            .unwrap();
+        assert_eq!(store.list().unwrap()[0].identity, None);
+        saved.group = Some("prod".into());
+        store.save_host(&mut saved).unwrap();
+        let kept: String = store
+            .0
+            .query_row("SELECT method FROM host_auth", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, "key");
+    }
+
+    #[test]
+    fn an_identity_swaps_its_password_for_a_key_and_discards_the_old_secret() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = HostStore::initialize(
+            Connection::open_in_memory().unwrap(),
+            Vault::new(directory.path()),
+        )
+        .unwrap();
+        let first = store
+            .save_identity(
+                None,
+                "Deploy".into(),
+                "deploy".into(),
+                SecretUpdate::Password("example-password"),
+            )
+            .unwrap();
+        let second = store
+            .save_identity(
+                Some(first.id),
+                "Deploy".into(),
+                "deploy".into(),
+                SecretUpdate::Key {
+                    name: "id_ed25519",
+                    content: "example-key",
+                },
+            )
+            .unwrap();
+        assert!(store.vault().load(&first.secret_ref).is_err());
+        assert_eq!(
+            store.vault().load(&second.secret_ref).unwrap().as_str(),
+            "example-key"
+        );
+        let kept = store
+            .save_identity(
+                Some(first.id),
+                "Deploy".into(),
+                "ops".into(),
+                SecretUpdate::Keep,
+            )
+            .unwrap();
+        assert_eq!(kept.key.as_deref(), Some("id_ed25519"));
+        assert_eq!(
+            store.list_identities().unwrap()[0].key.as_deref(),
+            Some("id_ed25519")
+        );
     }
 
     #[test]
@@ -615,22 +668,22 @@ mod tests {
                 None,
                 "Debian".into(),
                 "debian".into(),
-                PasswordUpdate::Entered("example-password"),
+                SecretUpdate::Password("example-password"),
             )
             .unwrap();
         let mut user = Host {
-            auth: Some(HostAuth::Identity(identity.id)),
+            identity: Some(identity.id),
             ..host()
         };
         store.save_host(&mut user).unwrap();
 
         assert!(store.delete_identity(identity.id).is_err());
-        assert!(store.vault().load(&identity.password_ref).is_ok());
+        assert!(store.vault().load(&identity.secret_ref).is_ok());
 
         store.delete(user.id).unwrap();
         store.delete_identity(identity.id).unwrap();
         assert!(store.list_identities().unwrap().is_empty());
-        assert!(store.vault().load(&identity.password_ref).is_err());
+        assert!(store.vault().load(&identity.secret_ref).is_err());
         assert!(store.delete_identity(identity.id).is_err());
     }
 
@@ -650,7 +703,7 @@ mod tests {
             store
                 .save_host(&mut Host {
                     name: name.into(),
-                    auth: Some(HostAuth::Identity(id)),
+                    identity: Some(id),
                     ..host()
                 })
                 .unwrap();
@@ -658,7 +711,7 @@ mod tests {
         assert!(
             store
                 .save_host(&mut Host {
-                    auth: Some(HostAuth::Identity(id + 1)),
+                    identity: Some(id + 1),
                     ..host()
                 })
                 .is_err()
@@ -669,17 +722,17 @@ mod tests {
                 Some(id),
                 "Linux".into(),
                 "operator".into(),
-                PasswordUpdate::Keep,
+                SecretUpdate::Keep,
             )
             .unwrap();
-        assert_eq!(edited.password_ref, "example-reference");
+        assert_eq!(edited.secret_ref, "example-reference");
         assert_eq!(store.list_identities().unwrap()[0].username, "operator");
         assert!(
             store
                 .list()
                 .unwrap()
                 .iter()
-                .all(|host| host.auth == Some(HostAuth::Identity(id)))
+                .all(|host| host.identity == Some(id))
         );
     }
 }

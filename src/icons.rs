@@ -23,7 +23,6 @@ pub(crate) const LOCK: &str = "lock";
 pub(crate) const REFRESH: &str = "refresh";
 pub(crate) const INFO: &str = "info";
 pub(crate) const USER: &str = "user";
-pub(crate) const AGENT: &str = "agent";
 pub(crate) const MORE: &str = "more";
 pub(crate) const CLOCK: &str = "clock";
 pub(crate) const IMPORT: &str = "import";
@@ -100,7 +99,6 @@ impl AssetSource for Icons {
             REFRESH => "M20 12a8 8 0 1 1-2.3-5.6M20 4v4h-4",
             INFO => "M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18Zm0 8v5m0-8h.1",
             USER => "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-7 8a7 7 0 0 1 14 0",
-            AGENT => "M8 7V3m8 4V3M6 7h12v4a6 6 0 0 1-12 0V7Zm6 10v4",
             MORE => "M5 12h.1M12 12h.1M19 12h.1",
             CLOCK => "M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18Zm0 4v5l3 2",
             IMPORT => "M12 4v11m-5-5 5 5 5-5M5 20h14",
@@ -146,7 +144,6 @@ impl AssetSource for Icons {
             REFRESH,
             INFO,
             USER,
-            AGENT,
             MORE,
             CLOCK,
             IMPORT,

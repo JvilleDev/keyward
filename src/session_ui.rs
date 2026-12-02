@@ -15,15 +15,14 @@ use zeroize::Zeroizing;
 use crate::{
     context_menu::Entry,
     host_trust::{Conflict, TrustStore},
-    hosts::{Host, HostAuth},
+    hosts::Host,
     icons,
     menus::{Action, keygen_removal, ssh_command},
     motion::{Activate, MotionFrame, Palette, Rise},
-    ssh::{self, Auth, Event, Failure, Password, Reason, Target},
+    ssh::{self, Auth, Event, Failure, Reason, Secret, Target},
     terminal::Terminal,
     text_field::TextField,
     theme::*,
-    ui::home_path,
     widgets::*,
     workspace::{View, Workspace, valid_username},
 };
@@ -207,14 +206,12 @@ impl Workspace {
         let Some(host) = self.selected_host().cloned() else {
             return;
         };
-        if host.auth.is_none() {
+        if host.identity.is_none() {
             self.edit_host(window, cx);
             return;
         }
-        if let Some(HostAuth::Identity(id)) = host.auth
-            && self
-                .identity(id)
-                .is_some_and(|identity| !identity.password_local)
+        if let Some(id) = host.identity
+            && self.identity(id).is_some_and(|identity| !identity.saved)
         {
             self.switch_view(View::Identities, cx);
             self.open_identity_editor(Some(id), window, cx);
@@ -233,31 +230,30 @@ impl Workspace {
     }
 
     pub(crate) fn saved_login(&self, host: Host) -> Result<Login, &'static str> {
-        let auth = match &host.auth {
-            Some(HostAuth::Agent) => Auth::Agent,
-            Some(HostAuth::Identity(id)) => {
-                let identity = self
-                    .identity(*id)
-                    .ok_or("La identidad guardada ya no existe.")?;
-                if !identity.password_local {
-                    return Err(
-                        "Abre esta identidad en Identidades para guardar su contraseña en Keyward.",
-                    );
-                }
-                Auth::Password(Password::Local {
-                    vault: self.vault.clone(),
-                    account: identity.password_ref.clone(),
-                })
-            }
-            Some(HostAuth::Key(path)) => Auth::Key(path.clone()),
-            None => return Err("Configura la autenticación del host antes de conectar."),
+        let id = host
+            .identity
+            .ok_or("Elige una identidad para el host antes de conectar.")?;
+        let identity = self
+            .identity(id)
+            .ok_or("La identidad guardada ya no existe.")?;
+        if !identity.saved {
+            return Err(
+                "Abre esta identidad en Identidades para guardar su contraseña en Keyward.",
+            );
+        }
+        let secret = Secret::Local {
+            vault: self.vault.clone(),
+            account: identity.secret_ref.clone(),
         };
-        let username = self
-            .host_username(&host)
-            .map(str::to_owned)
-            .or_else(|| std::env::var("USER").ok())
-            .filter(|name| valid_username(name))
-            .ok_or("Configura un usuario de SSH válido en el host.")?;
+        let auth = if identity.key.is_some() {
+            Auth::Key(secret)
+        } else {
+            Auth::Password(secret)
+        };
+        let username = identity.username.clone();
+        if !valid_username(&username) {
+            return Err("La identidad no tiene un usuario de SSH válido.");
+        }
         let target = Target {
             hostname: host.hostname.clone(),
             port: host.port,
@@ -1441,19 +1437,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let (id, host_id) = (tab.id, tab.host.id);
-        let identity = match tab.host.auth {
-            Some(HostAuth::Identity(id)) => self.identity(id).map(|identity| identity.name.clone()),
-            _ => None,
-        };
-        let access = match &tab.host.auth {
-            Some(HostAuth::Agent) => "Agente SSH".to_owned(),
-            Some(HostAuth::Identity(_)) => identity.as_ref().map_or_else(
-                || "Identidad".to_owned(),
-                |name| format!("Identidad · {name}"),
-            ),
-            Some(HostAuth::Key(path)) => format!("Clave · {}", home_path(path)),
-            None => "Sin configurar".to_owned(),
-        };
+        let identity = tab.host.identity.and_then(|id| self.identity(id));
+        let access = identity.map_or_else(
+            || "Identidad no disponible".to_owned(),
+            |identity| format!("Identidad · {}", identity.name),
+        );
         // The system's own words stay available, under a cause people can read.
         let (cause, technical) = match (&failure.reason, failure.message.split_once(": ")) {
             (Reason::Network, Some((cause, detail))) => {
@@ -1462,7 +1450,7 @@ impl Workspace {
             _ => (failure.message.clone(), None),
         };
         let user = &tab.username;
-        let checks: Vec<String> = match (&failure.reason, &tab.host.auth) {
+        let checks: Vec<String> = match (&failure.reason, identity) {
             (Reason::Network, _) => vec![
                 format!(
                     "La dirección {} y el puerto {}.",
@@ -1471,19 +1459,16 @@ impl Workspace {
                 "Que el servidor esté encendido y acepte conexiones SSH.".into(),
                 "Tu red, VPN o cortafuegos.".into(),
             ],
-            (Reason::Credentials, Some(HostAuth::Identity(_))) => vec![
+            (Reason::Credentials, Some(identity)) if identity.key.is_some() => vec![format!(
+                "El usuario {user} y que su authorized_keys incluya la clave de la identidad «{}».",
+                identity.name
+            )],
+            (Reason::Credentials, Some(identity)) => vec![
                 format!(
                     "El usuario {user} y la contraseña de la identidad «{}».",
-                    identity.clone().unwrap_or_default()
+                    identity.name
                 ),
                 "Que el servidor acepte contraseñas (PasswordAuthentication).".into(),
-            ],
-            (Reason::Credentials, Some(HostAuth::Key(_))) => vec![format!(
-                "El usuario {user} y que su authorized_keys incluya esta clave."
-            )],
-            (Reason::Credentials, _) => vec![
-                format!("El usuario {user}."),
-                "Que la clave esté cargada en el agente (ssh-add -l).".into(),
             ],
             _ => Vec::new(),
         };
@@ -1617,10 +1602,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let id = tab.id;
-        let file = match &tab.host.auth {
-            Some(HostAuth::Key(path)) => home_path(path),
-            _ => "Clave privada".into(),
-        };
+        let key = tab
+            .host
+            .identity
+            .and_then(|id| self.identity(id))
+            .map_or_else(
+                || "Clave privada".to_owned(),
+                |identity| match &identity.key {
+                    Some(file) => format!("{} · {file}", identity.name),
+                    None => identity.name.clone(),
+                },
+            );
         card(480., LINE)
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "enter" {
@@ -1641,7 +1633,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(pair("Archivo", mono(file).truncate()))
+                    .child(pair("Identidad", text(key).truncate()))
                     .child(pair("Servidor", mono(tab.endpoint()))),
             )
             .child(field(

@@ -1,18 +1,15 @@
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, KeyBinding, Menu, MenuItem,
-    PathPromptOptions, Window, actions,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, KeyBinding, Menu, MenuItem, Window,
+    actions,
 };
 
 use crate::{
     context_menu::ContextMenu,
     group_ui::GroupEditor,
     host_trust::{Pin, TrustStore},
-    hosts::{Host, HostAuth, HostStore},
+    hosts::{Host, HostStore},
     identities::Identity,
     identity_ui::IdentityEditor,
     monitor_ui::Monitor,
@@ -50,7 +47,6 @@ pub(crate) enum Field {
     Name,
     Address,
     Port,
-    User,
     Identity,
     Key,
     GroupName,
@@ -86,23 +82,13 @@ pub(crate) struct Editor {
     pub(crate) id: Option<i64>,
     pub(crate) name: Entity<TextField>,
     pub(crate) hostname: Entity<TextField>,
-    pub(crate) username: Entity<TextField>,
     pub(crate) port: Entity<TextField>,
     pub(crate) group: Entity<TextField>,
-    pub(crate) method: HostMethod,
     pub(crate) identity: Option<i64>,
-    pub(crate) key: Option<PathBuf>,
     /// Typing the name of a group that does not exist yet.
     pub(crate) new_group: bool,
     /// A saved host that only lacks a way in; saving it connects.
     pub(crate) configuring: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HostMethod {
-    Agent,
-    Identity,
-    Key,
 }
 
 pub(crate) struct Workspace {
@@ -299,13 +285,10 @@ impl Workspace {
         self.identities.iter().find(|identity| identity.id == id)
     }
 
-    pub(crate) fn host_username<'a>(&'a self, host: &'a Host) -> Option<&'a str> {
-        match host.auth {
-            Some(HostAuth::Identity(id)) => {
-                self.identity(id).map(|identity| identity.username.as_str())
-            }
-            _ => host.username.as_deref(),
-        }
+    /// The user a host logs in as, which its identity decides.
+    pub(crate) fn host_username(&self, host: &Host) -> Option<&str> {
+        self.identity(host.identity?)
+            .map(|identity| identity.username.as_str())
     }
 
     pub(crate) fn reconcile_selection(&mut self, cx: &App) {
@@ -460,7 +443,7 @@ impl Workspace {
         self.dismiss_editor();
         self.toast = None;
         self.alert = None;
-        let auth = host.as_ref().and_then(|host| host.auth.as_ref());
+        let identity = host.as_ref().and_then(|host| host.identity);
         let monospaced = |value: String, placeholder: &'static str, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut field = TextField::new(value, placeholder, cx);
@@ -470,7 +453,7 @@ impl Workspace {
         };
         let editor = Editor {
             new_group: false,
-            configuring: host.is_some() && auth.is_none(),
+            configuring: host.is_some() && identity.is_none(),
             id: host.as_ref().map(|host| host.id),
             name: cx.new(|cx| {
                 TextField::new(
@@ -486,13 +469,6 @@ impl Workspace {
                     .map(|host| host.hostname.clone())
                     .unwrap_or_default(),
                 "servidor.example.net",
-                cx,
-            ),
-            username: monospaced(
-                host.as_ref()
-                    .and_then(|host| host.username.clone())
-                    .unwrap_or_default(),
-                "Tu usuario de macOS",
                 cx,
             ),
             port: monospaced(
@@ -512,19 +488,7 @@ impl Workspace {
                     cx,
                 )
             }),
-            method: match auth {
-                Some(HostAuth::Identity(_)) => HostMethod::Identity,
-                Some(HostAuth::Key(_)) => HostMethod::Key,
-                _ => HostMethod::Agent,
-            },
-            identity: match auth {
-                Some(HostAuth::Identity(id)) => Some(*id),
-                _ => None,
-            },
-            key: match auth {
-                Some(HostAuth::Key(path)) => Some(path.clone()),
-                _ => None,
-            },
+            identity,
         };
         editor.name.read(cx).focus_handle(cx).focus(window);
         self.editor = Some(editor);
@@ -551,16 +515,6 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn set_host_method(&mut self, method: HostMethod, cx: &mut Context<Self>) {
-        if !self.saving
-            && let Some(editor) = &mut self.editor
-        {
-            editor.method = method;
-            self.error = None;
-            cx.notify();
-        }
-    }
-
     pub(crate) fn select_host_identity(&mut self, id: i64, cx: &mut Context<Self>) {
         if !self.saving
             && let Some(editor) = &mut self.editor
@@ -569,37 +523,6 @@ impl Workspace {
             self.error = None;
             cx.notify();
         }
-    }
-
-    pub(crate) fn choose_host_key(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = &self.editor else { return };
-        if self.saving {
-            return;
-        }
-        let editor_name = editor.name.clone();
-        let choice = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Elegir clave privada SSH".into()),
-        });
-        cx.spawn(async move |workspace, cx| {
-            if let Ok(Ok(Some(paths))) = choice.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = workspace.update(cx, |this, cx| {
-                    if !this.saving
-                        && let Some(editor) = &mut this.editor
-                        && editor.name == editor_name
-                    {
-                        editor.key = Some(path);
-                        this.error = None;
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
     }
 
     pub(crate) fn save_host(&mut self, cx: &mut Context<Self>) {
@@ -615,35 +538,15 @@ impl Workspace {
             editor.id,
             read(&editor.name),
             read(&editor.hostname),
-            read(&editor.username),
             &read(&editor.port),
             read(&editor.group),
         )
         .and_then(|mut host| {
-            host.auth = Some(match editor.method {
-                HostMethod::Agent => HostAuth::Agent,
-                HostMethod::Identity => {
-                    let id = editor
-                        .identity
-                        .filter(|id| self.identity(*id).is_some())
-                        .ok_or((Field::Identity, "Selecciona una identidad SSH."))?;
-                    HostAuth::Identity(id)
-                }
-                HostMethod::Key => HostAuth::Key(
-                    editor
-                        .key
-                        .clone()
-                        .ok_or((Field::Key, "Elige el archivo de la clave privada."))?,
-                ),
-            });
-            if editor.method != HostMethod::Identity
-                && host
-                    .username
-                    .as_deref()
-                    .is_some_and(|name| !valid_username(name))
-            {
-                return Err((Field::User, "Escribe un usuario de SSH válido."));
-            }
+            let id = editor
+                .identity
+                .filter(|id| self.identity(*id).is_some())
+                .ok_or((Field::Identity, "Selecciona una identidad SSH."))?;
+            host.identity = Some(id);
             Ok(host)
         });
         match values {
@@ -968,7 +871,6 @@ fn validate_host(
     id: Option<i64>,
     name: String,
     hostname: String,
-    username: String,
     port: &str,
     group: String,
 ) -> Result<Host, (Field, &'static str)> {
@@ -997,10 +899,9 @@ fn validate_host(
         id: id.unwrap_or_default(),
         name,
         hostname,
-        username: (!username.is_empty()).then_some(username),
         port,
         group: (!group.is_empty()).then_some(group),
-        auth: None,
+        identity: None,
         os: None,
     })
 }

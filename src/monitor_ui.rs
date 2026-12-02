@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use crate::{
-    hosts::{Host, HostAuth},
+    hosts::Host,
     icons,
     menus::Action,
     monitor::{self, Metrics, Update},
@@ -140,13 +140,9 @@ impl Workspace {
 
     /// The identity of a host whose password is still not saved in Keyward.
     fn pending_password(&self, host: &Host) -> Option<i64> {
-        match host.auth {
-            Some(HostAuth::Identity(id)) => self
-                .identity(id)
-                .filter(|identity| !identity.password_local)
-                .map(|identity| identity.id),
-            _ => None,
-        }
+        self.identity(host.identity?)
+            .filter(|identity| !identity.saved)
+            .map(|identity| identity.id)
     }
 
     /// The latest reading of a host as plain text, for the clipboard.
@@ -417,7 +413,7 @@ impl Workspace {
                         move |this, window, cx| this.perform(Action::ConnectHost(id), window, cx),
                     ),
                 )
-            } else if host.auth.is_none() {
+            } else if host.identity.is_none() {
                 actions.child(
                     action("monitor-configure", "Configurar acceso", icons::KEY)
                         .run(motion, window, cx, edit),

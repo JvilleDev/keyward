@@ -10,7 +10,7 @@ use gpui::{
 use crate::{
     branding,
     host_trust::Pin,
-    hosts::{Host, HostAuth},
+    hosts::Host,
     icons,
     menus::Action,
     motion::{ActivateControl, MotionFrame, Palette, Rise},
@@ -685,7 +685,7 @@ impl Workspace {
                                 button(("row-connect", id as u64), "Conectar", Kind::Secondary)
                                     .icon(icons::TERMINAL)
                                     .small()
-                                    .enabled(enabled && host.auth.is_some())
+                                    .enabled(enabled && host.identity.is_some())
                                     .run(motion, window, cx, move |this, window, cx| {
                                         cx.stop_propagation();
                                         this.perform(Action::ConnectHost(id), window, cx)
@@ -820,22 +820,20 @@ impl Workspace {
 
     /// Icon and words for how a host logs in, and whether that needs attention.
     fn access_summary(&self, host: &Host) -> (&'static str, String, bool) {
-        match &host.auth {
-            Some(HostAuth::Agent) => (icons::AGENT, "Agente SSH".into(), false),
-            Some(HostAuth::Identity(id)) => self.identity(*id).map_or_else(
-                || (icons::ALERT, "Identidad no disponible".into(), true),
-                |identity| (icons::USER, identity.name.clone(), false),
-            ),
-            Some(HostAuth::Key(path)) => (
-                icons::KEY,
-                path.file_name().map_or_else(
-                    || "Clave privada".into(),
-                    |name| name.to_string_lossy().into_owned(),
-                ),
-                false,
-            ),
-            None => (icons::ALERT, "Sin configurar".into(), true),
-        }
+        let Some(id) = host.identity else {
+            return (icons::ALERT, "Sin configurar".into(), true);
+        };
+        self.identity(id).map_or_else(
+            || (icons::ALERT, "Identidad no disponible".into(), true),
+            |identity| {
+                let icon = if identity.key.is_some() {
+                    icons::KEY
+                } else {
+                    icons::USER
+                };
+                (icon, identity.name.clone(), false)
+            },
+        )
     }
 
     /// The form or details the side panel holds right now.
@@ -992,18 +990,14 @@ impl Workspace {
         let id = host.id;
         let enabled = !self.saving;
         let username = self.host_username(&host).map(str::to_owned);
-        let identity = match host.auth {
-            Some(HostAuth::Identity(id)) => self.identity(id).map(|identity| identity.name.clone()),
-            _ => None,
-        };
-        let access = match &host.auth {
-            Some(HostAuth::Agent) => "Agente SSH".to_owned(),
-            Some(HostAuth::Identity(_)) => identity.as_ref().map_or_else(
-                || "Identidad no disponible".to_owned(),
-                |name| format!("Identidad · {name}"),
-            ),
-            Some(HostAuth::Key(path)) => format!("Clave · {}", home_path(path)),
-            None => "Sin configurar".to_owned(),
+        let identity = host
+            .identity
+            .and_then(|id| self.identity(id))
+            .map(|identity| identity.name.clone());
+        let access = match (&identity, host.identity) {
+            (Some(name), _) => format!("Identidad · {name}"),
+            (None, Some(_)) => "Identidad no disponible".to_owned(),
+            (None, None) => "Sin configurar".to_owned(),
         };
         let pin = self.pin_for(&host.hostname, host.port);
         let (pin_label, pin_tone) = match pin {
@@ -1070,20 +1064,16 @@ impl Workspace {
                     ),
             )
             .rise(shown)
-        } else if host.auth.is_none() {
+        } else if host.identity.is_none() {
             div()
                 .flex()
                 .flex_col()
                 .gap_3()
                 .child(banner(
                     Tone::Warn,
-                    "Falta el método de acceso",
+                    "Falta la identidad",
                     Some(
-                        format!(
-                            "{} se guardó con una versión anterior. Elige cómo autenticarte para poder conectar.",
-                            host.name
-                        )
-                        .into(),
+                        format!("Elige una identidad para poder conectar a {}.", host.name).into(),
                     ),
                 ))
                 .child(
@@ -1137,11 +1127,10 @@ impl Workspace {
         };
 
         let block = |title: &'static str| div().flex().flex_col().gap(px(9.)).child(section(title));
-        let user = match (&username, &identity) {
-            (Some(name), Some(_)) => format!("{name} · de la identidad"),
-            (Some(name), None) => name.clone(),
-            (None, _) => "Tu usuario de macOS".to_owned(),
-        };
+        let user = username.map_or_else(
+            || "Lo decide la identidad".to_owned(),
+            |name| format!("{name} · de la identidad"),
+        );
         let mut body = div()
             .child(heading)
             .child(actions)

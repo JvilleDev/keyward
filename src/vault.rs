@@ -51,7 +51,7 @@ impl Vault {
             .map_err(vault_io)?;
         let nonce_end = FORMAT.len() + NONCE_LEN;
         if !data.starts_with(FORMAT) || data.len() < nonce_end + AES_256_GCM.tag_len() {
-            return Err("La contraseña guardada tiene un formato inválido.".into());
+            return Err("La credencial guardada tiene un formato inválido.".into());
         }
         let nonce = Nonce::try_assume_unique_for_key(&data[FORMAT.len()..nonce_end])
             .map_err(|_| crypto_error())?;
@@ -68,13 +68,13 @@ impl Vault {
             && let Err(error) = fs::remove_file(path)
             && error.kind() != io::ErrorKind::NotFound
         {
-            eprintln!("Keyward: no se pudo retirar una contraseña anterior de la bóveda. {error}");
+            eprintln!("Keyward: no se pudo retirar una credencial anterior de la bóveda. {error}");
         }
     }
 
     fn password_path(&self, account: &str) -> Result<PathBuf, String> {
         if account.len() != 32 || !account.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("La referencia de la contraseña es inválida.".into());
+            return Err("La referencia de la credencial es inválida.".into());
         }
         Ok(self.0.join(format!("{account}.enc")))
     }
@@ -166,7 +166,7 @@ fn vault_io(error: io::Error) -> String {
 }
 
 fn crypto_error() -> String {
-    "No se pudo cifrar o verificar la contraseña de la bóveda local.".into()
+    "No se pudo cifrar o verificar la credencial de la bóveda local.".into()
 }
 
 #[cfg(test)]

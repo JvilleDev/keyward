@@ -84,7 +84,7 @@ impl Workspace {
         };
         let idle = !self.saving;
         let command = ssh_command(&host.hostname, host.port, self.host_username(host));
-        let connect = if host.auth.is_some() {
+        let connect = if host.identity.is_some() {
             "Conectar"
         } else {
             "Configurar acceso…"
@@ -174,7 +174,7 @@ impl Workspace {
         let summary = self.monitor_summary(host);
         let entries = vec![
             Entry::action("Conectar por terminal", Action::ConnectHost(id))
-                .enabled(host.auth.is_some()),
+                .enabled(host.identity.is_some()),
             Entry::action("Reconectar monitor", Action::ReconnectMonitor(id)),
             Entry::Separator,
             Entry::action("Copiar dirección", Action::CopyText(host.hostname.clone())),
