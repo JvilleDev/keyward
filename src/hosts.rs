@@ -18,6 +18,10 @@ pub struct Host {
     pub(crate) identity: Option<i64>,
     /// Detected after a login; see `system::lookup`.
     pub(crate) os: Option<String>,
+    /// Terminal theme of its own; `None` follows the default.
+    pub(crate) theme: Option<String>,
+    /// Set the same shell prompt in its sessions; see `prompt`.
+    pub(crate) unified_prompt: bool,
 }
 
 pub struct HostStore(Connection, Vault);
@@ -62,6 +66,10 @@ impl HostStore {
             );
             CREATE TABLE IF NOT EXISTS host_groups (
                 name TEXT PRIMARY KEY NOT NULL CHECK(length(trim(name)) > 0)
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                name TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL
             );",
         )?;
         let columns = {
@@ -69,9 +77,15 @@ impl HostStore {
             let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
             columns.collect::<Result<Vec<_>>>()?
         };
-        for column in ["group_name", "os"] {
+        for (column, kind) in [
+            ("group_name", "TEXT"),
+            ("os", "TEXT"),
+            ("theme", "TEXT"),
+            ("unified_prompt", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
             if !columns.iter().any(|name| name == column) {
-                transaction.execute(&format!("ALTER TABLE hosts ADD COLUMN {column} TEXT"), [])?;
+                transaction
+                    .execute(&format!("ALTER TABLE hosts ADD COLUMN {column} {kind}"), [])?;
             }
         }
         // Hosts saved by earlier versions only carry the group name.
@@ -106,7 +120,8 @@ impl HostStore {
         // Rows of the retired agent and loose key methods are left alone; those
         // hosts show as unconfigured until they get an identity.
         let mut statement = self.0.prepare(
-            "SELECT h.id, h.name, h.hostname, h.port, h.group_name, a.identity_id, h.os
+            "SELECT h.id, h.name, h.hostname, h.port, h.group_name, a.identity_id, h.os,
+                    h.theme, h.unified_prompt
                FROM hosts h LEFT JOIN host_auth a ON h.id = a.host_id AND a.method = 'identity'
               ORDER BY h.name COLLATE NOCASE, h.id",
         )?;
@@ -119,6 +134,8 @@ impl HostStore {
                 group: row.get(4)?,
                 identity: row.get(5)?,
                 os: row.get(6)?,
+                theme: row.get(7)?,
+                unified_prompt: row.get(8)?,
             })
         })?;
         rows.collect()
@@ -145,16 +162,33 @@ impl HostStore {
         }
         let id = if host.id == 0 {
             transaction.execute(
-                "INSERT INTO hosts (name, hostname, port, group_name) VALUES (?1, ?2, ?3, ?4)",
-                params![host.name, host.hostname, host.port, host.group],
+                "INSERT INTO hosts (name, hostname, port, group_name, theme, unified_prompt)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    host.name,
+                    host.hostname,
+                    host.port,
+                    host.group,
+                    host.theme,
+                    host.unified_prompt
+                ],
             )?;
             transaction.last_insert_rowid()
         } else {
             let changed = transaction.execute(
                 // A different endpoint may run a different system.
                 "UPDATE hosts SET name = ?1, hostname = ?2, port = ?3, group_name = ?4,
+                    theme = ?6, unified_prompt = ?7,
                     os = CASE WHEN hostname = ?2 AND port = ?3 THEN os END WHERE id = ?5",
-                params![host.name, host.hostname, host.port, host.group, host.id],
+                params![
+                    host.name,
+                    host.hostname,
+                    host.port,
+                    host.group,
+                    host.id,
+                    host.theme,
+                    host.unified_prompt
+                ],
             )?;
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -191,6 +225,25 @@ impl HostStore {
             params![id, hostname, port, os],
         )?;
         Ok(changed > 0)
+    }
+
+    pub(crate) fn setting(&self, name: &str) -> Result<Option<String>> {
+        self.0
+            .query_row(
+                "SELECT value FROM settings WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub(crate) fn set_setting(&self, name: &str, value: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO settings (name, value) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            [name, value],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn list_groups(&self) -> Result<Vec<String>> {
@@ -435,7 +488,33 @@ mod tests {
             group: None,
             identity: None,
             os: None,
+            theme: None,
+            unified_prompt: false,
         }
+    }
+
+    #[test]
+    fn terminal_preferences_persist() {
+        let mut store = store();
+        assert_eq!(store.setting("terminal_theme").unwrap(), None);
+        store.set_setting("terminal_theme", "nord").unwrap();
+        store.set_setting("terminal_theme", "dia").unwrap();
+        assert_eq!(
+            store.setting("terminal_theme").unwrap().as_deref(),
+            Some("dia")
+        );
+
+        let mut saved = Host {
+            theme: Some("nord".into()),
+            unified_prompt: true,
+            ..host()
+        };
+        store.save_host(&mut saved).unwrap();
+        assert_eq!(store.list().unwrap(), vec![saved.clone()]);
+        saved.theme = None;
+        saved.unified_prompt = false;
+        store.save_host(&mut saved).unwrap();
+        assert_eq!(store.list().unwrap(), vec![saved]);
     }
 
     fn store() -> HostStore {

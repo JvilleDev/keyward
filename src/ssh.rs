@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     host_trust::{Conflict, Trust, TrustStore},
-    system,
+    prompt, system,
     vault::Vault,
 };
 
@@ -57,6 +57,8 @@ pub(crate) struct Target {
     pub(crate) auth: Auth,
     /// Ask the server which system it runs once the login succeeds.
     pub(crate) detect_system: bool,
+    /// Start the shell with Keyward's prompt; see `prompt`.
+    pub(crate) unified_prompt: bool,
 }
 
 pub(crate) enum Command {
@@ -552,6 +554,7 @@ async fn setup(
     trust: TrustStore,
     events: &mpsc::Sender<Event>,
 ) -> Result<(Connection, Channel<client::Msg>), Failure> {
+    let unified_prompt = target.unified_prompt;
     let connection = connect(target, trust, events).await?;
     let handle = connection.0.as_ref().expect("connection owns its handle");
     let mut channel = timed(
@@ -573,11 +576,19 @@ async fn setup(
     )
     .await?;
     confirmation(&mut channel, events, "la terminal remota").await?;
-    timed(
-        "No se pudo iniciar el shell remoto",
-        channel.request_shell(true),
-    )
-    .await?;
+    if unified_prompt {
+        timed(
+            "No se pudo iniciar el shell remoto",
+            channel.exec(true, prompt::command()),
+        )
+        .await?;
+    } else {
+        timed(
+            "No se pudo iniciar el shell remoto",
+            channel.request_shell(true),
+        )
+        .await?;
+    }
     confirmation(&mut channel, events, "el shell remoto").await?;
     Ok((connection, channel))
 }
@@ -736,6 +747,7 @@ mod tests {
                 username: "tester".into(),
                 auth,
                 detect_system: false,
+                unified_prompt: false,
             }
         }
         fn start(&self, auth: Auth) -> Session {
@@ -825,6 +837,11 @@ mod tests {
             command: &[u8],
             session: &mut server::Session,
         ) -> Result<(), Self::Error> {
+            if command == prompt::command().as_bytes() {
+                session.channel_success(channel)?;
+                session.data(channel, b"listo".to_vec())?;
+                return Ok(());
+            }
             let output: &[u8] = if command == system::PROBE.as_bytes() {
                 b"Linux\nID=debian\n"
             } else {
@@ -881,6 +898,19 @@ mod tests {
     }
     fn password() -> Auth {
         Auth::Password(Secret::Test(Zeroizing::new("test-password".into())))
+    }
+
+    #[tokio::test]
+    async fn the_unified_prompt_starts_the_shell_with_a_command() {
+        let fixture = Fixture::new(false).await;
+        fixture.remember_server();
+        let target = Target {
+            unified_prompt: true,
+            ..fixture.target(password())
+        };
+        let mut session = start(target, fixture.trust()).unwrap();
+        assert!(matches!(event(&mut session).await, Event::Connected));
+        assert!(matches!(event(&mut session).await, Event::Data(data) if data == b"listo"));
     }
 
     #[tokio::test]

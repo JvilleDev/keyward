@@ -1,7 +1,13 @@
 //! Native terminal surface. Alacritty owns the VT state; GPUI only paints its viewport.
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
-use crate::ssh::{Command, INITIAL_COLS, INITIAL_ROWS};
+use crate::{
+    ssh::{Command, INITIAL_COLS, INITIAL_ROWS},
+    terminal_theme::{Appearance, Theme},
+};
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener},
@@ -9,7 +15,7 @@ use alacritty_terminal::{
     index::{Column, Line, Point as GridPoint, Side},
     selection::{Selection, SelectionType},
     term::{Config, TermMode, cell::Flags},
-    vte::ansi::{Color, NamedColor, Processor},
+    vte::ansi::{Color, Processor, Rgb},
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, Element, ElementInputHandler,
@@ -19,12 +25,6 @@ use gpui::{
     px, relative, rgb, size,
 };
 use tokio::sync::mpsc::Sender;
-
-const FONT_SIZE: f32 = 13.;
-const LINE_HEIGHT: f32 = 20.;
-const BACKGROUND: u32 = 0x15171c;
-const FOREGROUND: u32 = 0xd7dce5;
-const SELECTION: u32 = 0x3d527a;
 
 actions!(
     keyward_terminal,
@@ -43,13 +43,36 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Answers what the remote program asks the terminal.
 #[derive(Clone)]
-struct TerminalEvents(Sender<Command>);
+struct TerminalEvents {
+    commands: Sender<Command>,
+    /// Shared with the terminal so color queries report the theme in use.
+    theme: Arc<Mutex<&'static Theme>>,
+}
+impl TerminalEvents {
+    fn new(commands: Sender<Command>, theme: &'static Theme) -> Self {
+        Self {
+            commands,
+            theme: Arc::new(Mutex::new(theme)),
+        }
+    }
+}
 impl EventListener for TerminalEvents {
     fn send_event(&self, event: Event) {
-        if let Event::PtyWrite(text) = event {
-            let _ = self.0.try_send(Command::Input(text.into_bytes()));
-        }
+        let text = match event {
+            Event::PtyWrite(text) => text,
+            // Programs such as vim ask for the background to pick readable colors.
+            Event::ColorRequest(index, reply) => {
+                let Ok(theme) = self.theme.lock() else {
+                    return;
+                };
+                let [_, r, g, b] = theme.color(index).to_be_bytes();
+                reply(Rgb { r, g, b })
+            }
+            _ => return,
+        };
+        let _ = self.commands.try_send(Command::Input(text.into_bytes()));
     }
 }
 
@@ -82,18 +105,20 @@ pub(crate) struct Terminal {
     /// A drag that started on the terminal is in progress.
     selecting: bool,
     scroll_remainder: f32,
+    appearance: Appearance,
+    events: TerminalEvents,
 }
 
 /// The cell under a pointer position, clamped to the viewport.
 fn cell_at(
     position: Point<Pixels>,
     origin: Point<Pixels>,
-    cell_width: Pixels,
+    cell: gpui::Size<Pixels>,
     size: TerminalSize,
     display_offset: usize,
 ) -> (GridPoint, Side) {
-    let x = (f32::from(position.x - origin.x) / f32::from(cell_width).max(1.)).max(0.);
-    let y = (f32::from(position.y - origin.y) / LINE_HEIGHT).max(0.);
+    let x = (f32::from(position.x - origin.x) / f32::from(cell.width).max(1.)).max(0.);
+    let y = (f32::from(position.y - origin.y) / f32::from(cell.height).max(1.)).max(0.);
     let column = (x as usize).min(size.cols - 1);
     let row = (y as usize).min(size.rows - 1);
     // Past the last cell counts as its right half, so a drag includes it.
@@ -122,14 +147,19 @@ fn selection_text<T: EventListener>(term: &Term<T>) -> Option<String> {
 }
 
 impl Terminal {
-    pub(crate) fn new(commands: Sender<Command>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        commands: Sender<Command>,
+        appearance: Appearance,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let size = TerminalSize {
             cols: INITIAL_COLS as usize,
             rows: INITIAL_ROWS as usize,
         };
+        let events = TerminalEvents::new(commands.clone(), appearance.theme);
         Self {
             focus: cx.focus_handle(),
-            term: Term::new(Config::default(), &size, TerminalEvents(commands.clone())),
+            term: Term::new(Config::default(), &size, events.clone()),
             parser: Processor::new(),
             commands,
             size,
@@ -138,7 +168,20 @@ impl Terminal {
             cell_width: px(8.),
             selecting: false,
             scroll_remainder: 0.,
+            appearance,
+            events,
         }
+    }
+
+    pub(crate) fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        if self.appearance == appearance {
+            return;
+        }
+        self.appearance = appearance;
+        if let Ok(mut theme) = self.events.theme.lock() {
+            *theme = appearance.theme;
+        }
+        cx.notify();
     }
 
     pub(crate) fn feed(&mut self, data: &[u8], cx: &mut Context<Self>) {
@@ -183,7 +226,7 @@ impl Terminal {
         Some(cell_at(
             position,
             self.bounds?.origin,
-            self.cell_width,
+            size(self.cell_width, px(self.appearance.line_height())),
             self.size,
             self.term.grid().display_offset(),
         ))
@@ -380,6 +423,8 @@ impl EntityInputHandler for Terminal {
 
 impl Render for Terminal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let appearance = self.appearance;
+        let line_height = appearance.line_height();
         div()
             .size_full()
             .min_w_0()
@@ -387,11 +432,11 @@ impl Render for Terminal {
             .px_3()
             .py_2()
             .overflow_hidden()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(FOREGROUND))
+            .bg(rgb(appearance.theme.background))
+            .text_color(rgb(appearance.theme.foreground))
             .font_family("Menlo")
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .text_size(px(f32::from(appearance.font_size)))
+            .line_height(px(line_height))
             .key_context("KeywardTerminal")
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::start_selection))
@@ -404,42 +449,24 @@ impl Render for Terminal {
                 cx.listener(|this, _: &ReverseTab, _, cx| this.input(b"\x1b[Z".to_vec(), cx)),
             )
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.input(vec![0x1b], cx)))
-            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
-                this.scroll_remainder +=
-                    f32::from(event.delta.pixel_delta(px(LINE_HEIGHT)).y) / LINE_HEIGHT;
-                let lines = this.scroll_remainder.trunc() as i32;
-                this.scroll_remainder -= lines as f32;
-                this.term.scroll_display(Scroll::Delta(lines));
-                cx.stop_propagation();
-                cx.notify();
-            }))
+            .on_scroll_wheel(
+                cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                    this.scroll_remainder +=
+                        f32::from(event.delta.pixel_delta(px(line_height)).y) / line_height;
+                    let lines = this.scroll_remainder.trunc() as i32;
+                    this.scroll_remainder -= lines as f32;
+                    this.term.scroll_display(Scroll::Delta(lines));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .child(TerminalElement {
                 terminal: cx.entity(),
             })
     }
 }
 
-fn palette(index: usize) -> u32 {
-    const ANSI: [u32; 16] = [
-        0x22252d, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf, 0x5c6370,
-        0xff7a85, 0xb0db91, 0xffd68e, 0x80c7ff, 0xdf98f4, 0x70d4df, 0xffffff,
-    ];
-    match index {
-        0..=15 => ANSI[index],
-        16..=231 => {
-            let n = index - 16;
-            let component = |n: usize| if n == 0 { 0 } else { 55 + n * 40 };
-            ((component(n / 36) << 16) | (component(n / 6 % 6) << 8) | component(n % 6)) as u32
-        }
-        232..=255 => {
-            let v = (8 + (index - 232) * 10) as u32;
-            v * 0x010101
-        }
-        _ => FOREGROUND,
-    }
-}
-
-fn color(color: Color, colors: &alacritty_terminal::term::color::Colors) -> u32 {
+fn color(color: Color, colors: &alacritty_terminal::term::color::Colors, theme: &Theme) -> u32 {
     let index = match color {
         Color::Spec(c) => return (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b),
         Color::Indexed(i) => i as usize,
@@ -448,13 +475,7 @@ fn color(color: Color, colors: &alacritty_terminal::term::color::Colors) -> u32 
     if let Some(c) = colors[index] {
         return (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
     }
-    if index == NamedColor::Background as usize {
-        BACKGROUND
-    } else if index == NamedColor::Foreground as usize {
-        FOREGROUND
-    } else {
-        palette(index)
-    }
+    theme.color(index)
 }
 
 struct TerminalElement {
@@ -471,6 +492,7 @@ struct TerminalPaint {
     runs: Vec<PaintedRun>,
     cursor: Option<(usize, usize)>,
     cell_width: Pixels,
+    appearance: Appearance,
 }
 
 impl IntoElement for TerminalElement {
@@ -510,21 +532,25 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> TerminalPaint {
+        let appearance = self.terminal.read(cx).appearance;
+        let theme = appearance.theme;
+        let font_size = px(f32::from(appearance.font_size));
+        let line_height = px(appearance.line_height());
         let font = window.text_style().font();
         let normal = TextRun {
             len: 1,
             font: font.clone(),
-            color: rgb(FOREGROUND).into(),
+            color: rgb(theme.foreground).into(),
             background_color: None,
             underline: None,
             strikethrough: None,
         };
         let cell_width = window
             .text_system()
-            .shape_line("M".into(), px(FONT_SIZE), &[normal], None)
+            .shape_line("M".into(), font_size, &[normal], None)
             .width;
         let cols = ((bounds.size.width / cell_width).floor() as usize).clamp(2, 1000);
-        let rows = ((bounds.size.height / px(LINE_HEIGHT)).floor() as usize).clamp(1, 500);
+        let rows = ((bounds.size.height / line_height).floor() as usize).clamp(1, 500);
         self.terminal.update(cx, |terminal, _| {
             terminal.bounds = Some(bounds);
             terminal.cell_width = cell_width;
@@ -552,7 +578,7 @@ impl Element for TerminalElement {
         let mut text = String::new();
         let mut start = (0, 0);
         let mut cells = 0;
-        let mut attrs = (FOREGROUND, BACKGROUND, Flags::empty());
+        let mut attrs = (theme.foreground, theme.background, Flags::empty());
         let mut flush =
             |text: &mut String, start: (usize, usize), cells: usize, attrs: (u32, u32, Flags)| {
                 if text.is_empty() {
@@ -583,7 +609,7 @@ impl Element for TerminalElement {
                 };
                 let line = window
                     .text_system()
-                    .shape_line(text, px(FONT_SIZE), &[run], None);
+                    .shape_line(text, font_size, &[run], None);
                 runs.push(PaintedRun {
                     line,
                     column: start.0,
@@ -605,8 +631,8 @@ impl Element for TerminalElement {
             {
                 continue;
             }
-            let mut fg = color(cell.fg, content.colors);
-            let mut bg = color(cell.bg, content.colors);
+            let mut fg = color(cell.fg, content.colors, theme);
+            let mut bg = color(cell.bg, content.colors, theme);
             if cell.flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -614,7 +640,7 @@ impl Element for TerminalElement {
                 fg = bg;
             }
             if selection.is_some_and(|selection| selection.contains(indexed.point)) {
-                bg = SELECTION;
+                bg = theme.selection;
             }
             let next = (fg, bg, cell.flags);
             let column = indexed.point.column.0;
@@ -643,6 +669,7 @@ impl Element for TerminalElement {
             runs,
             cursor,
             cell_width,
+            appearance,
         }
     }
     fn paint(
@@ -676,31 +703,33 @@ impl Element for TerminalElement {
             ElementInputHandler::new(bounds, self.terminal.clone()),
             cx,
         );
+        let theme = state.appearance.theme;
+        let height = state.appearance.line_height();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for run in &state.runs {
                 let origin = bounds.origin
                     + point(
                         state.cell_width * run.column as f32,
-                        px(LINE_HEIGHT * run.row as f32),
+                        px(height * run.row as f32),
                     );
                 window.paint_quad(fill(
                     Bounds::new(
                         origin,
-                        size(state.cell_width * run.cells as f32, px(LINE_HEIGHT)),
+                        size(state.cell_width * run.cells as f32, px(height)),
                     ),
                     rgb(run.background),
                 ));
-                let _ = run.line.paint(origin, px(LINE_HEIGHT), window, cx);
+                let _ = run.line.paint(origin, px(height), window, cx);
             }
             if let Some((col, row)) = state.cursor {
-                let origin = bounds.origin
-                    + point(state.cell_width * col as f32, px(LINE_HEIGHT * row as f32));
+                let origin =
+                    bounds.origin + point(state.cell_width * col as f32, px(height * row as f32));
                 window.paint_quad(fill(
-                    Bounds::new(origin, size(px(2.), px(LINE_HEIGHT))),
+                    Bounds::new(origin, size(px(2.), px(height))),
                     rgb(if focus.is_focused(window) {
-                        0xa6b6d5
+                        theme.cursor
                     } else {
-                        0x596170
+                        theme.cursor_idle
                     }),
                 ));
             }
@@ -715,7 +744,8 @@ mod tests {
     fn terminal(output: &[u8]) -> Term<TerminalEvents> {
         let (commands, _) = tokio::sync::mpsc::channel(1);
         let size = TerminalSize { cols: 20, rows: 3 };
-        let mut term = Term::new(Config::default(), &size, TerminalEvents(commands));
+        let events = TerminalEvents::new(commands, Appearance::default().theme);
+        let mut term = Term::new(Config::default(), &size, events);
         Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new()
             .advance(&mut term, output);
         term
@@ -736,11 +766,25 @@ mod tests {
     }
 
     #[test]
+    fn answers_color_queries_with_the_theme() {
+        let (commands, mut sent) = tokio::sync::mpsc::channel(1);
+        let size = TerminalSize { cols: 20, rows: 3 };
+        let events = TerminalEvents::new(commands, crate::terminal_theme::theme(Some("dia")));
+        let mut term = Term::new(Config::default(), &size, events);
+        Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new()
+            .advance(&mut term, b"\x1b]11;?\x07");
+        let Ok(Command::Input(reply)) = sent.try_recv() else {
+            panic!("expected an answer");
+        };
+        assert_eq!(reply, b"\x1b]11;rgb:fbfb/fbfb/fcfc\x07");
+    }
+
+    #[test]
     fn maps_the_pointer_to_cells_and_selects_a_dragged_range() {
         let size = TerminalSize { cols: 20, rows: 3 };
         let origin = point(px(10.), px(10.));
-        let at =
-            |x: f32, y: f32, offset| cell_at(point(px(x), px(y)), origin, px(8.), size, offset);
+        let cell = gpui::size(px(8.), px(20.));
+        let at = |x: f32, y: f32, offset| cell_at(point(px(x), px(y)), origin, cell, size, offset);
         assert_eq!(
             at(0., 0., 0),
             (GridPoint::new(Line(0), Column(0)), Side::Left)

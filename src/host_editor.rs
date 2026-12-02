@@ -4,6 +4,7 @@ use gpui::{Context, Div, Entity, FontWeight, Window, div, prelude::*, px, rgb};
 use crate::{
     icons,
     motion::{Activate, MotionFrame, Palette, Rise},
+    terminal_theme::THEMES,
     text_field::TextField,
     theme::*,
     ui::Panel,
@@ -142,6 +143,9 @@ impl Workspace {
                 .child(self.render_group_choices(motion, window, cx));
         }
         body = body.child(self.render_identity_choices(motion, window, cx));
+        if !configuring {
+            body = body.child(self.render_terminal_choices(motion, window, cx));
+        }
 
         let save = if self.saving {
             "Guardando…"
@@ -175,6 +179,131 @@ impl Workspace {
             body,
             footer: Some(footer),
         })
+    }
+
+    /// The theme of this host's terminals and whether they get Keyward's prompt.
+    fn render_terminal_choices(
+        &mut self,
+        motion: &MotionFrame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(editor) = &self.editor else {
+            return div();
+        };
+        let (selected, prompt) = (editor.theme, editor.unified_prompt);
+        let enabled = !self.saving;
+        let default = self.appearance.theme;
+        let mut themes = div().flex().flex_wrap().gap(px(6.));
+        for (position, theme) in std::iter::once(None)
+            .chain(THEMES.iter().map(Some))
+            .enumerate()
+        {
+            let id = theme.map(|theme| theme.id);
+            let active = selected == id;
+            let fill = if active { ACCENT_TINT } else { SURFACE };
+            let shown = theme.unwrap_or(default);
+            themes = themes.child(
+                motion
+                    .surface(
+                        ("host-theme", position as u64),
+                        Palette::new(fill, if active { fill } else { HOVER }, PRESSED),
+                        enabled,
+                        window,
+                        cx,
+                    )
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(if active { ACCENT_LINE } else { LINE }))
+                    .cursor_pointer()
+                    // A swatch of the theme: its background with a line of its text.
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(LINE_STRONG))
+                            .bg(rgb(shown.background))
+                            .child(div().w(px(7.)).h(px(2.)).bg(rgb(shown.foreground))),
+                    )
+                    .child(
+                        text(theme.map_or("Predeterminado", |theme| theme.label))
+                            .text_size(px(12.)),
+                    )
+                    .on_activate(cx.listener(move |this, _, _, cx| {
+                        if let Some(editor) = this.editor.as_mut().filter(|_| !this.saving) {
+                            editor.theme = id;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let check = div()
+            .size(px(14.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.))
+            .border_1()
+            .map(|check| {
+                if prompt {
+                    check.border_color(rgb(ACCENT)).bg(rgb(ACCENT)).child(glyph(
+                        icons::CHECK,
+                        11.,
+                        SURFACE,
+                    ))
+                } else {
+                    check.border_color(rgb(LINE_STRONG)).bg(rgb(SURFACE))
+                }
+            });
+        let toggle = motion
+            .surface(
+                "host-prompt",
+                Palette::new(SURFACE, HOVER, PRESSED),
+                enabled,
+                window,
+                cx,
+            )
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .cursor_pointer()
+            .child(check)
+            .child(
+                text("Prompt unificado")
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .on_activate(cx.listener(|this, _, _, cx| {
+                if let Some(editor) = this.editor.as_mut().filter(|_| !this.saving) {
+                    editor.unified_prompt = !editor.unified_prompt;
+                    cx.notify();
+                }
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(section("Terminal"))
+            .child(themes)
+            .child(toggle)
+            .child(hint(
+                "Muestra usuario@equipo:carpeta$ al conectar, en bash o zsh, sin cambiar archivos del servidor. Se omite la línea «Last login».",
+            ))
     }
 
     /// The identities as radio rows, or an invitation to create the first one.

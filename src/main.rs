@@ -1,3 +1,4 @@
+mod appearance_ui;
 mod branding;
 mod context_menu;
 mod group_ui;
@@ -11,10 +12,12 @@ mod menus;
 mod monitor;
 mod monitor_ui;
 mod motion;
+mod prompt;
 mod session_ui;
 mod ssh;
 mod system;
 mod terminal;
+mod terminal_theme;
 mod text_field;
 mod theme;
 mod toast;

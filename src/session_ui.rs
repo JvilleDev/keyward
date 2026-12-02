@@ -260,6 +260,7 @@ impl Workspace {
             username,
             auth,
             detect_system: host.os.is_none(),
+            unified_prompt: host.unified_prompt,
         };
         Ok(Login { host, target })
     }
@@ -304,6 +305,8 @@ impl Workspace {
                     .enabled(tab.opened_shell),
                 Entry::Separator,
             ]);
+            entries.extend(self.appearance_entries(tab.host.id));
+            entries.push(Entry::Separator);
         }
         entries.extend([
             Entry::action("Duplicar sesión", Action::DuplicateSession(id)),
@@ -368,6 +371,22 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.with_terminal(id, window, cx, Terminal::clear_history);
+    }
+
+    /// Applies the current appearance to every open terminal.
+    pub(crate) fn restyle_terminals(&mut self, cx: &mut Context<Self>) {
+        for tab in &self.ssh.tabs {
+            // A deleted host keeps the theme it connected with.
+            let host = self
+                .hosts
+                .iter()
+                .find(|host| host.id == tab.host.id)
+                .unwrap_or(&tab.host);
+            let appearance = self.appearance_for(host);
+            tab.terminal
+                .update(cx, |terminal, cx| terminal.set_appearance(appearance, cx));
+        }
+        cx.notify();
     }
 
     /// Opens another tab with the host's current settings.
@@ -530,7 +549,8 @@ impl Workspace {
 
         let id = self.ssh.next_id;
         self.ssh.next_id += 1;
-        let terminal = cx.new(|cx| Terminal::new(commands.clone(), cx));
+        let appearance = self.appearance_for(&host);
+        let terminal = cx.new(|cx| Terminal::new(commands.clone(), appearance, cx));
         let tab = SessionTab {
             id,
             host,
@@ -1033,7 +1053,21 @@ impl Workspace {
                     .text_size(px(11.5)),
             );
         if !over {
-            return bar;
+            if !tab.opened_shell {
+                return bar;
+            }
+            let host = tab.host.id;
+            return bar.child(div().flex_1()).child(
+                button("ssh-appearance", "Apariencia", Kind::Ghost)
+                    .small()
+                    .on(CHROME)
+                    .run(motion, window, cx, move |this, window, cx| {
+                        let at = window.mouse_position();
+                        let entries = this.appearance_entries(host);
+                        this.open_menu(at, entries, window, cx)
+                    })
+                    .h(px(22.)),
+            );
         }
         if let SessionStatus::Ended(Err(failure)) = &tab.status {
             bar = bar.child(separator()).child(

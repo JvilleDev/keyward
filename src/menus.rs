@@ -4,6 +4,7 @@ use gpui::{ClipboardItem, Context, Pixels, Point, Window};
 use crate::{
     context_menu::Entry,
     hosts::Host,
+    terminal_theme::Theme,
     workspace::{Change, View, Workspace},
 };
 
@@ -34,6 +35,9 @@ pub(crate) enum Action {
     RetrySession(u64),
     CloseSession(u64),
     CloseOtherSessions(u64),
+    HostTheme(i64, Option<&'static str>),
+    DefaultTheme(&'static Theme),
+    FontSize(u8),
 }
 
 /// One argument as it must be typed into a shell.
@@ -276,6 +280,18 @@ impl Workspace {
             Action::RetrySession(id) => self.retry_session_tab(id, window, cx),
             Action::CloseSession(id) => self.close_session(id, window, cx),
             Action::CloseOtherSessions(id) => self.close_other_sessions(id, window, cx),
+            Action::HostTheme(id, theme) => {
+                self.set_host_theme(id, theme, cx);
+                self.focus_active_session(window, cx);
+            }
+            Action::DefaultTheme(theme) => {
+                self.set_default_theme(theme, cx);
+                self.focus_active_session(window, cx);
+            }
+            Action::FontSize(size) => {
+                self.set_font_size(size, cx);
+                self.focus_active_session(window, cx);
+            }
         }
     }
 

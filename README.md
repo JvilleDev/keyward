@@ -10,7 +10,13 @@ En **Identidades**, guarda un nombre, un usuario de SSH y una contraseña o una 
 
 Si ya tenías una identidad en el Llavero, edítala y vuelve a escribir su contraseña o pulsa **Importar del Llavero…** una sola vez. La importación puede mostrar un permiso de macOS. Las conexiones con la identidad guardada en Keyward leen directamente la bóveda local.
 
-La terminal de Keyward emula VT y muestra la shell que ejecuta el servidor. Si el servidor configura un prompt como Starship, se verá en la terminal integrada.
+La terminal de Keyward emula VT y muestra la shell que ejecuta el servidor. Si el servidor configura un prompt como Starship, se verá en la terminal integrada, salvo que el host tenga el prompt unificado.
+
+### Apariencia
+
+Hay cuatro temas: **Noche** (predeterminado), **Día**, **Nord** y **Gruvbox**. El tema predeterminado y el tamaño de texto se eligen en **Apariencia**, en la barra de la sesión, o con el clic derecho sobre la terminal. Cada host puede tener su propio tema, por ejemplo para distinguir producción. El tema define el fondo, el texto, el cursor, la selección y los 16 colores ANSI; los colores de la paleta de 256 o RGB que elija un programa se respetan.
+
+**Prompt unificado**, al editar un host, muestra `usuario@equipo:carpeta$` en `bash` y `zsh` desde la siguiente conexión (en rojo para `root`). En lugar de pedir un shell, Keyward ejecuta [un script](src/prompt.sh) que arranca tu shell de inicio de sesión: muestra el mensaje del día, omite la línea «Last login» y no modifica archivos del servidor (en `zsh` usa un directorio temporal que se borra solo). Un tema de prompt como Powerlevel10k sigue mandando, no llega a `sudo su` ni a un `ssh` anidado, y no debe activarse en equipos sin `sh`, como Windows o routers.
 
 Keyward consulta `~/.ssh/known_hosts` en modo de solo lectura y guarda localmente las huellas que apruebes. Comprueba una huella nueva por un canal confiable antes de aceptarla. Las claves cambiadas y los certificados de servidor no admitidos bloquean la sesión. Si una clave cambió de forma legítima, la pantalla de bloqueo permite olvidar la huella que guardó Keyward, con confirmación; las entradas de `known_hosts` se borran con `ssh-keygen -R`. En **Sesiones**, ⌘W cierra la pestaña activa. Las contraseñas, las claves privadas y las frases de paso no se guardan en SQLite.
 

@@ -14,6 +14,7 @@ use crate::{
     identity_ui::IdentityEditor,
     monitor_ui::Monitor,
     session_ui::Sessions,
+    terminal_theme::{self, Appearance, FONT_SIZE_SETTING, THEME_SETTING},
     text_field::{TextChanged, TextField},
     toast::Toast,
     vault::Vault,
@@ -89,6 +90,8 @@ pub(crate) struct Editor {
     pub(crate) new_group: bool,
     /// A saved host that only lacks a way in; saving it connects.
     pub(crate) configuring: bool,
+    pub(crate) theme: Option<&'static str>,
+    pub(crate) unified_prompt: bool,
 }
 
 pub(crate) struct Workspace {
@@ -125,6 +128,8 @@ pub(crate) struct Workspace {
     pub(crate) confirm_delete: bool,
     pub(crate) saving: bool,
     pub(crate) ssh: Sessions,
+    /// How terminals look unless their host has its own theme.
+    pub(crate) appearance: Appearance,
 }
 
 pub(crate) enum Change {
@@ -132,6 +137,8 @@ pub(crate) enum Change {
     Delete(i64),
     /// A host saved only to move it between groups; the screen stays where it is.
     Assign(Host),
+    /// A host saved only to change its terminal theme.
+    Theme(Host),
     SaveGroup {
         original: Option<String>,
         name: String,
@@ -161,7 +168,14 @@ impl Workspace {
             cx.notify();
         })
         .detach();
+        // Unreadable preferences are not worth refusing to start over.
+        let setting = |name| store.setting(name).ok().flatten();
+        let appearance = Appearance {
+            theme: terminal_theme::theme(setting(THEME_SETTING).as_deref()),
+            font_size: terminal_theme::font_size(setting(FONT_SIZE_SETTING).as_deref()),
+        };
         Self {
+            appearance,
             vault: store.vault(),
             store: Arc::new(Mutex::new(store)),
             hosts,
@@ -444,6 +458,11 @@ impl Workspace {
         self.toast = None;
         self.alert = None;
         let identity = host.as_ref().and_then(|host| host.identity);
+        let theme = host
+            .as_ref()
+            .and_then(|host| host.theme.as_deref())
+            .map(|id| terminal_theme::theme(Some(id)).id);
+        let unified_prompt = host.as_ref().is_some_and(|host| host.unified_prompt);
         let monospaced = |value: String, placeholder: &'static str, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut field = TextField::new(value, placeholder, cx);
@@ -489,6 +508,8 @@ impl Workspace {
                 )
             }),
             identity,
+            theme,
+            unified_prompt,
         };
         editor.name.read(cx).focus_handle(cx).focus(window);
         self.editor = Some(editor);
@@ -547,6 +568,8 @@ impl Workspace {
                 .filter(|id| self.identity(*id).is_some())
                 .ok_or((Field::Identity, "Selecciona una identidad SSH."))?;
             host.identity = Some(id);
+            host.theme = editor.theme.map(str::to_owned);
+            host.unified_prompt = editor.unified_prompt;
             Ok(host)
         });
         match values {
@@ -624,6 +647,7 @@ impl Workspace {
                             this.announce(format!("Host añadido: {name}"), cx);
                         }
                         this.reconcile_selection(cx);
+                        this.restyle_terminals(cx);
                         this.monitor_new_host(id, cx);
                         if std::mem::take(&mut this.connect_after_save) {
                             this.pending_connect = Some(id);
@@ -657,6 +681,22 @@ impl Workspace {
                             *existing = host;
                         }
                         this.reconcile_selection(cx);
+                    }
+                    Ok(Change::Theme(host)) => {
+                        // An editor opened meanwhile would save the old theme back.
+                        if this
+                            .editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.id == Some(host.id))
+                        {
+                            this.dismiss_editor();
+                        }
+                        if let Some(existing) =
+                            this.hosts.iter_mut().find(|item| item.id == host.id)
+                        {
+                            *existing = host;
+                        }
+                        this.restyle_terminals(cx);
                     }
                     Ok(Change::SaveGroup {
                         original,
@@ -839,6 +879,10 @@ impl Change {
                 store.save_host(&mut host).map_err(storage_error)?;
                 Ok(Self::Assign(host))
             }
+            Self::Theme(mut host) => {
+                store.save_host(&mut host).map_err(storage_error)?;
+                Ok(Self::Theme(host))
+            }
             Self::SaveGroup {
                 original,
                 name,
@@ -903,5 +947,7 @@ fn validate_host(
         group: (!group.is_empty()).then_some(group),
         identity: None,
         os: None,
+        theme: None,
+        unified_prompt: false,
     })
 }
