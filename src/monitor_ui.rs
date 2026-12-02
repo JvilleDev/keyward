@@ -11,20 +11,22 @@ use crate::{
     icons,
     menus::Action,
     monitor::{self, Metrics, Update},
-    motion::{Activate, MotionFrame, Palette, Rise},
-    ui::{Button, LINE, MUTED, button, glyph, host_tile, text},
+    motion::{MotionFrame, Rise},
+    theme::*,
+    ui::page_header,
+    widgets::*,
     workspace::{View, Workspace},
 };
 
-const GOOD: u32 = 0x278061;
-const WARNING: u32 = 0xc07a12;
-const CRITICAL: u32 = 0xc03a3f;
-const TRACK: u32 = 0xe8eaee;
-const SKELETON: u32 = 0xd3d7df;
+const TRACK: u32 = 0xe8ebef;
+const SKELETON: u32 = 0xdde1e7;
 /// How long a bar takes to reach a new reading.
 const FILL_TIME: Duration = Duration::from_millis(500);
 /// Three cards fit beside the sidebar in the default window.
 const CARD_WIDTH: f32 = 296.;
+/// Every card is this tall, so none of them moves its neighbours.
+const CARD_HEIGHT: f32 = 272.;
+const PENDING_PASSWORD: &str = "Guarda en Keyward la contraseña de su identidad.";
 
 enum State {
     Connecting,
@@ -35,6 +37,29 @@ enum State {
     },
     /// The host lacks something needed to log in unattended.
     Unconfigured(&'static str),
+}
+
+impl State {
+    /// Stopped for want of something only the user can provide.
+    fn locked(&self) -> bool {
+        match self {
+            Self::Unconfigured(_) => true,
+            Self::Failed { message, .. } => {
+                message == monitor::UNVERIFIED || message == monitor::NEEDS_PASSPHRASE
+            }
+            _ => false,
+        }
+    }
+
+    fn label(&self) -> (&'static str, Tone) {
+        match self {
+            state if state.locked() => ("Sin acceso", Tone::Neutral),
+            Self::Connecting => ("Conectando", Tone::Info),
+            Self::Online => ("En línea", Tone::Ok),
+            Self::Failed { retry: true, .. } => ("Reintentando", Tone::Warn),
+            Self::Failed { .. } | Self::Unconfigured(_) => ("Detenido", Tone::Danger),
+        }
+    }
 }
 
 pub(crate) struct HostMonitor {
@@ -77,10 +102,8 @@ impl Workspace {
             generation,
             _watch: None,
         };
-        let pending_password = matches!(host.auth, Some(HostAuth::Identity(identity))
-            if self.identity(identity).is_some_and(|identity| !identity.password_local));
-        let login = if pending_password {
-            Err("Guarda en Keyward la contraseña de su identidad.")
+        let login = if self.pending_password(&host).is_some() {
+            Err(PENDING_PASSWORD)
         } else {
             self.saved_login(host)
         };
@@ -113,6 +136,17 @@ impl Workspace {
         }
         self.monitor.hosts.insert(id, entry);
         cx.notify();
+    }
+
+    /// The identity of a host whose password is still not saved in Keyward.
+    fn pending_password(&self, host: &Host) -> Option<i64> {
+        match host.auth {
+            Some(HostAuth::Identity(id)) => self
+                .identity(id)
+                .filter(|identity| !identity.password_local)
+                .map(|identity| identity.id),
+            _ => None,
+        }
     }
 
     /// The latest reading of a host as plain text, for the clipboard.
@@ -182,6 +216,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        const DETAIL: &str = "Se actualiza cada 10 s mientras esta pantalla está abierta.";
+        let main = div().flex_1().min_w_0().min_h_0().flex().flex_col();
+        if self.hosts.is_empty() {
+            let action = button("monitor-new-host", "Nuevo host", Kind::Primary)
+                .icon(icons::PLUS)
+                .shortcut("⌘N")
+                .run(motion, window, cx, |this, window, cx| {
+                    this.new_host(window, cx)
+                });
+            return main
+                .child(page_header("Monitor", None, Some(DETAIL), None, div()))
+                .child(empty(
+                    icons::ACTIVITY,
+                    "Nada que monitorizar",
+                    "Cuando añadas hosts Linux con acceso configurado, verás aquí su CPU, memoria, discos y red, sin instalar nada en ellos.",
+                    action,
+                ));
+        }
         let mut hosts: Vec<&Host> = self.hosts.iter().collect();
         hosts.sort_by_cached_key(|host| {
             (
@@ -191,73 +243,37 @@ impl Workspace {
                 host.id,
             )
         });
-        let count = |wanted: fn(&State) -> bool| {
+        let count = |wanted: Tone| {
             self.monitor
                 .hosts
                 .values()
-                .filter(|entry| wanted(&entry.state))
+                .filter(|entry| entry.state.label().1 == wanted)
                 .count()
         };
-        let summary = format!(
-            "{} en línea · {} conectando · {} sin datos",
-            count(|state| matches!(state, State::Online)),
-            count(|state| matches!(state, State::Connecting)),
-            count(|state| matches!(state, State::Failed { .. } | State::Unconfigured(_))),
+        let online = count(Tone::Ok);
+        let connecting = count(Tone::Info);
+        let silent = self.monitor.hosts.len() - online - connecting;
+        let mut actions = div();
+        for (total, label, tone) in [
+            (online, "en línea", Tone::Ok),
+            (connecting, "conectando", Tone::Info),
+            (silent, "sin datos", Tone::Neutral),
+        ] {
+            if total > 0 {
+                actions = actions.child(badge(format!("{total} {label}"), tone, None));
+            }
+        }
+        actions = actions.child(
+            button("monitor-reconnect", "Reconectar todo", Kind::Secondary)
+                .icon(icons::REFRESH)
+                .enabled(!self.saving)
+                .run(motion, window, cx, |this, _, cx| this.start_monitoring(cx)),
         );
-        let mut cards = div().flex().flex_wrap().items_start().gap_3().pb_4();
+        let mut cards = div().flex().flex_wrap().items_start().gap_3().px_6().pb_5();
         for (position, host) in hosts.into_iter().enumerate() {
             cards = cards.child(self.render_monitor_card(host, position, motion, window, cx));
         }
-        if self.hosts.is_empty() {
-            cards = cards.child(
-                text("Añade un host para empezar a monitorizarlo.")
-                    .text_sm()
-                    .text_color(rgb(MUTED)),
-            );
-        }
-        div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .px_7()
-            .pt_8()
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_4()
-                    .mb_4()
-                    .child(
-                        div()
-                            .child(
-                                text("Monitor")
-                                    .text_size(px(36.))
-                                    .font_weight(FontWeight::BOLD),
-                            )
-                            .child(
-                                text("Todos tus hosts, actualizados cada 10 segundos.")
-                                    .mt_1()
-                                    .text_size(px(13.))
-                                    .text_color(rgb(MUTED)),
-                            ),
-                    )
-                    .child(
-                        button(
-                            "monitor-reconnect",
-                            "Reconectar todo",
-                            Button::Secondary,
-                            !self.saving,
-                            motion,
-                            window,
-                            cx,
-                        )
-                        .on_activate(cx.listener(|this, _, _, cx| this.start_monitoring(cx))),
-                    ),
-            )
-            .child(text(summary).mb_3().text_xs().text_color(rgb(MUTED)))
+        main.child(page_header("Monitor", None, Some(DETAIL), None, actions))
             .child(
                 div()
                     .id("monitor-list")
@@ -279,13 +295,7 @@ impl Workspace {
         let id = host.id;
         let entry = self.monitor.hosts.get(&id);
         let shown = motion.enter_nth(("monitor-card", id as u64), position, window, cx);
-        let (status, color) = match entry.map(|entry| &entry.state) {
-            None | Some(State::Connecting) => ("Conectando", 0x465872),
-            Some(State::Online) => ("En línea", GOOD),
-            Some(State::Failed { retry: true, .. }) => ("Reintentando", WARNING),
-            Some(State::Failed { .. }) => ("Detenido", CRITICAL),
-            Some(State::Unconfigured(_)) => ("Sin acceso", MUTED),
-        };
+        let (label, tone) = entry.map_or(("Conectando", Tone::Info), |entry| entry.state.label());
         let subtitle = match &host.group {
             Some(group) => format!("{} · {group}", host.hostname),
             None => host.hostname.clone(),
@@ -293,14 +303,16 @@ impl Workspace {
         let card = div()
             .rise(shown)
             .w(px(CARD_WIDTH))
-            .p_3()
+            .h(px(CARD_HEIGHT))
+            .px(px(14.))
+            .py_3()
             .flex()
             .flex_col()
-            .gap_2()
-            .rounded_lg()
+            .gap(px(10.))
+            .rounded(px(8.))
             .border_1()
             .border_color(rgb(LINE))
-            .bg(rgb(0xffffff))
+            .bg(rgb(SURFACE))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -311,8 +323,8 @@ impl Workspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .child(host_tile(host.os.as_deref(), false))
+                    .gap(px(10.))
+                    .child(host_tile(host.os.as_deref(), 28.))
                     .child(
                         div()
                             .flex_1()
@@ -320,99 +332,164 @@ impl Workspace {
                             .child(
                                 text(host.name.clone())
                                     .truncate()
-                                    .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(
                                 text(subtitle)
                                     .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(MUTED)),
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(INK3)),
                             ),
                     )
                     .child(
-                        div()
+                        status(label, tone, motion.cycle_if(tone == Tone::Info))
                             .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(rgb(color))
-                                    .when(status == "Conectando", |dot| {
-                                        dot.opacity(motion.pulse())
-                                    }),
-                            )
-                            .child(
-                                text(status)
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(color)),
-                            ),
+                            .text_size(px(11.5)),
                     ),
             );
 
-        let metrics = entry.and_then(|entry| entry.metrics.as_deref());
-        let readings = match entry.map(|entry| &entry.state) {
-            Some(State::Failed { .. }) => placeholders(|| Reading::Failed),
-            Some(State::Unconfigured(_)) => placeholders(|| Reading::Empty("—")),
-            _ => metrics.map_or_else(|| placeholders(|| Reading::Loading), gauges),
-        };
-        let mut card = card;
-        for (slot, reading) in readings.into_iter().enumerate() {
-            let key = format!("gauge-{id}-{slot}");
-            card = card.child(gauge(key, reading, motion, window, cx));
+        if let Some(entry) = entry
+            && matches!(entry.state, State::Failed { .. } | State::Unconfigured(_))
+        {
+            return card.child(self.render_monitor_problem(host, &entry.state, motion, window, cx));
         }
 
-        // The details of a healthy host, or what went wrong and what to do about it.
-        let footer = div()
-            .h(px(64.))
-            .flex_shrink_0()
+        let metrics = entry.and_then(|entry| entry.metrics.as_deref());
+        let readings = metrics.map_or_else(|| placeholders(|| Reading::Loading), gauges);
+        let mut bars = div().flex().flex_col().gap(px(6.));
+        for (slot, reading) in readings.into_iter().enumerate() {
+            let key = format!("gauge-{id}-{slot}");
+            bars = bars.child(gauge(key, reading, motion, window, cx));
+        }
+        let values = metrics.map_or_else(|| DETAILS.map(|_| Reading::Loading), details);
+        let mut footer = div()
             .flex()
             .flex_col()
-            .justify_between();
-        let footer = match entry.map(|entry| &entry.state) {
-            Some(State::Failed { message, retry }) => {
-                let shown = motion.enter(("monitor-failed", id as u64), window, cx);
-                let label = if *retry {
-                    "Reintentar ahora · automático en 30 s"
-                } else {
-                    "Reintentar"
-                };
-                footer.rise(shown).child(note(message.clone())).child(
-                    card_action(("monitor-retry", id as u64), label, motion, window, cx)
-                        .on_activate(cx.listener(move |this, _, _, cx| this.retry_monitor(id, cx))),
-                )
-            }
-            Some(State::Unconfigured(message)) => {
-                let shown = motion.enter(("monitor-unconfigured", id as u64), window, cx);
-                footer.rise(shown).child(note(*message)).child(
-                    card_action(
-                        ("monitor-configure", id as u64),
-                        "Configurar acceso",
+            .gap(px(2.))
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(LINE));
+        for (slot, (label, reading)) in DETAILS.into_iter().zip(values).enumerate() {
+            let key = format!("detail-{id}-{slot}");
+            footer = footer.child(stat_line(key, label.into(), reading, motion, window, cx));
+        }
+        card.child(bars).child(footer)
+    }
+
+    /// One reason and what to do about it, in place of the readings.
+    fn render_monitor_problem(
+        &self,
+        host: &Host,
+        state: &State,
+        motion: &MotionFrame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = host.id;
+        let (message, retry): (SharedString, bool) = match state {
+            State::Failed { message, retry } => (message.clone().into(), *retry),
+            State::Unconfigured(message) => ((*message).into(), false),
+            _ => (SharedString::default(), false),
+        };
+        let (icon, color) = if state.locked() {
+            (icons::LOCK, INK2)
+        } else if retry {
+            (icons::REFRESH, WARN)
+        } else {
+            (icons::PAUSE, DANGER)
+        };
+        let action = |name: &'static str, label: &'static str, path: &'static str| {
+            button((name, id as u64), label, Kind::Secondary)
+                .icon(path)
+                .small()
+        };
+        let edit = move |this: &mut Workspace, window: &mut Window, cx: &mut Context<Self>| {
+            this.perform(Action::EditHost(id), window, cx)
+        };
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        if state.locked() {
+            actions = if message.as_ref() == monitor::UNVERIFIED {
+                actions.child(
+                    action("monitor-connect", "Conectar por terminal", icons::TERMINAL).run(
                         motion,
                         window,
                         cx,
-                    )
-                    .on_activate(cx.listener(move |this, _, window, cx| {
-                        this.perform(Action::EditHost(id), window, cx)
-                    })),
+                        move |this, window, cx| this.perform(Action::ConnectHost(id), window, cx),
+                    ),
                 )
-            }
-            _ => {
-                let values = metrics.map_or_else(|| DETAILS.map(|_| Reading::Loading), details);
-                let mut footer = footer;
-                for (slot, (label, reading)) in DETAILS.into_iter().zip(values).enumerate() {
-                    let key = format!("detail-{id}-{slot}");
-                    footer =
-                        footer.child(stat_line(key, label.into(), reading, motion, window, cx));
-                }
-                footer
-            }
-        };
-        card.child(footer)
+            } else if host.auth.is_none() {
+                actions.child(
+                    action("monitor-configure", "Configurar acceso", icons::KEY)
+                        .run(motion, window, cx, edit),
+                )
+            } else if let Some(identity) = self.pending_password(host) {
+                actions.child(
+                    action("monitor-identity", "Abrir identidad", icons::KEY).run(
+                        motion,
+                        window,
+                        cx,
+                        move |this, window, cx| {
+                            this.switch_view(View::Identities, cx);
+                            this.open_identity_editor(Some(identity), window, cx);
+                        },
+                    ),
+                )
+            } else {
+                actions.child(
+                    action("monitor-edit", "Editar host", icons::PENCIL)
+                        .run(motion, window, cx, edit),
+                )
+            };
+        } else {
+            actions = actions.child(
+                action(
+                    "monitor-retry",
+                    if retry {
+                        "Reintentar ahora"
+                    } else {
+                        "Reintentar"
+                    },
+                    icons::REFRESH,
+                )
+                .run(motion, window, cx, move |this, _, cx| {
+                    this.retry_monitor(id, cx)
+                }),
+            );
+            actions = if retry {
+                actions.child(hint("Automático cada 30 s").text_size(px(11.5)))
+            } else {
+                actions.child(
+                    button(("monitor-edit", id as u64), "Editar host", Kind::Ghost)
+                        .small()
+                        .on(SUNKEN)
+                        .run(motion, window, cx, edit),
+                )
+            };
+        }
+        let shown = motion.enter(("monitor-problem", id as u64), window, cx);
+        div()
+            .rise(shown)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(10.))
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(SUNKEN))
+            .child(
+                div().flex().gap_2().child(glyph(icon, 15., color)).child(
+                    paragraph(message)
+                        .flex_1()
+                        .min_w_0()
+                        .line_clamp(6)
+                        .text_color(rgb(INK)),
+                ),
+            )
+            .child(actions)
     }
 }
 
@@ -450,44 +527,6 @@ fn summary(name: &str, hostname: &str, metrics: &Metrics) -> String {
     lines.push(format!("Carga: {one:.2} {five:.2} {fifteen:.2}"));
     lines.push(format!("Encendido hace {}", duration(metrics.uptime)));
     lines.join("\n")
-}
-
-fn card_action(
-    id: (&'static str, u64),
-    label: &'static str,
-    motion: &MotionFrame,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) -> gpui::Stateful<Div> {
-    motion
-        .surface(
-            id,
-            Palette::new(0xf1f2f5, 0xe4e9f1, 0xd6dfec),
-            true,
-            window,
-            cx,
-        )
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .h(px(26.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(rgb(LINE))
-        .text_xs()
-        .cursor_pointer()
-        .child(label)
-}
-
-fn note(message: impl Into<gpui::SharedString>) -> Div {
-    text(message)
-        .text_size(px(11.))
-        .line_height(px(15.))
-        .line_clamp(2)
-        .overflow_hidden()
-        .text_ellipsis()
-        .text_color(rgb(MUTED))
 }
 
 /// What one statistic of a card can show.
@@ -529,7 +568,7 @@ impl Gauge {
     }
 }
 
-/// Every card has the same rows in every state, so none of them changes size.
+/// Every card has the same rows while it has readings or waits for them.
 const GAUGES: [&str; 5] = ["CPU", "RAM", "Swap", "Disco /", "Disco adicional"];
 const DETAILS: [&str; 3] = ["Carga", "Red", "Encendido"];
 
@@ -605,34 +644,36 @@ fn stat_line(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Div {
+    let color = match reading {
+        Reading::Value(_) => INK,
+        _ => INK3,
+    };
     let value = match reading {
         Reading::Loading => div()
-            .w(px(54.))
-            .h(px(8.))
+            .w(px(52.))
+            .h(px(7.))
             .rounded_full()
             .bg(rgb(SKELETON))
             .opacity(motion.pulse()),
         Reading::Failed => {
             let shown = motion.enter(SharedString::from(format!("{key}-failed")), window, cx);
-            div()
-                .opacity(shown)
-                .child(glyph(icons::WINDOW_CLOSE, 13., CRITICAL))
+            text("No disponible").opacity(shown)
         }
-        Reading::Empty(value) => text(value).text_color(rgb(MUTED)),
+        Reading::Empty(value) => text(value),
         Reading::Value(value) => {
             let shown = motion.enter(SharedString::from(format!("{key}-value")), window, cx);
             text(value).font_weight(FontWeight::MEDIUM).opacity(shown)
         }
     };
     div()
-        .h(px(16.))
+        .h(px(15.))
         .flex()
         .items_center()
         .justify_between()
         .gap_2()
-        .text_size(px(11.))
-        .child(text(label).min_w_0().truncate().text_color(rgb(MUTED)))
-        .child(value.flex_shrink_0())
+        .text_size(px(11.5))
+        .child(text(label).min_w_0().truncate().text_color(rgb(INK2)))
+        .child(value.flex_shrink_0().text_color(rgb(color)))
 }
 
 fn gauge(
@@ -644,22 +685,18 @@ fn gauge(
 ) -> Div {
     let track = div()
         .relative()
-        .h(px(5.))
+        .h(px(4.))
         .rounded_full()
         .overflow_hidden()
         .bg(rgb(TRACK));
     let fill = match gauge.reading {
-        Reading::Empty(_) => None,
+        Reading::Empty(_) | Reading::Failed => None,
         Reading::Loading => Some(motion.sweep(SKELETON)),
-        Reading::Failed | Reading::Value(_) => {
-            let (fraction, color) = match gauge.reading {
-                Reading::Failed => (1., CRITICAL),
-                _ => (gauge.fraction.clamp(0., 1.), level(gauge.fraction)),
-            };
+        Reading::Value(_) => {
             let fraction = motion.tween(
                 SharedString::from(format!("{key}-fill")),
                 0.,
-                fraction,
+                gauge.fraction.clamp(0., 1.),
                 FILL_TIME,
                 Duration::ZERO,
                 window,
@@ -670,7 +707,7 @@ fn gauge(
                     .h_full()
                     .w(relative(fraction))
                     .rounded_full()
-                    .bg(rgb(color)),
+                    .bg(rgb(level(gauge.fraction).dot())),
             )
         }
     };
@@ -689,13 +726,13 @@ fn gauge(
         .child(track.children(fill))
 }
 
-fn level(fraction: f32) -> u32 {
+fn level(fraction: f32) -> Tone {
     if fraction >= 0.9 {
-        CRITICAL
+        Tone::Danger
     } else if fraction >= 0.7 {
-        WARNING
+        Tone::Warn
     } else {
-        GOOD
+        Tone::Ok
     }
 }
 

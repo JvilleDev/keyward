@@ -400,6 +400,40 @@ impl HostStore {
             password_local,
         })
     }
+
+    /// Removes an identity that no host uses, together with its password in the vault.
+    pub(crate) fn delete_identity(&mut self, id: i64) -> Result<(), String> {
+        let storage_error = |error: rusqlite::Error| error.to_string();
+        let transaction = self
+            .0
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let used: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM host_auth WHERE identity_id = ?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        if used {
+            return Err("Hay hosts que usan esta identidad.".into());
+        }
+        let (password_ref, password_local): (String, bool) = transaction
+            .query_row(
+                "DELETE FROM identities WHERE id = ?1 RETURNING password_ref, password_local",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_error)?
+            .ok_or("La identidad ya no existe.")?;
+        transaction.commit().map_err(storage_error)?;
+        // Only after the commit, so a failure never leaves an identity without its password.
+        if password_local {
+            self.1.discard(&password_ref);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -566,6 +600,38 @@ mod tests {
         assert_eq!(saved, updated);
         store.delete(updated.id).unwrap();
         assert!(store.delete(updated.id).is_err());
+    }
+
+    #[test]
+    fn deletes_only_identities_without_hosts_and_discards_their_password() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = HostStore::initialize(
+            Connection::open_in_memory().unwrap(),
+            Vault::new(directory.path()),
+        )
+        .unwrap();
+        let identity = store
+            .save_identity(
+                None,
+                "Debian".into(),
+                "debian".into(),
+                PasswordUpdate::Entered("example-password"),
+            )
+            .unwrap();
+        let mut user = Host {
+            auth: Some(HostAuth::Identity(identity.id)),
+            ..host()
+        };
+        store.save_host(&mut user).unwrap();
+
+        assert!(store.delete_identity(identity.id).is_err());
+        assert!(store.vault().load(&identity.password_ref).is_ok());
+
+        store.delete(user.id).unwrap();
+        store.delete_identity(identity.id).unwrap();
+        assert!(store.list_identities().unwrap().is_empty());
+        assert!(store.vault().load(&identity.password_ref).is_err());
+        assert!(store.delete_identity(identity.id).is_err());
     }
 
     #[test]

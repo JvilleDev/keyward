@@ -2,14 +2,16 @@
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Div, FocusHandle, FontWeight, KeyBinding, MouseButton, Pixels, Point,
-    SharedString, Size, Window, actions, deferred, div, point, prelude::*, px, rgb,
+    App, Context, Div, FocusHandle, KeyBinding, MouseButton, Pixels, Point, SharedString, Size,
+    Window, actions, deferred, div, point, prelude::*, px, rgb,
 };
 
 use crate::{
+    icons,
     menus::Action,
     motion::MotionFrame,
-    ui::{LINE, MUTED, text},
+    theme::*,
+    widgets::{glyph, pop_shadow, text},
     workspace::Workspace,
 };
 
@@ -18,8 +20,8 @@ actions!(
     [Previous, Next, Expand, Collapse, Confirm, Cancel]
 );
 
-const WIDTH: f32 = 224.;
-const ROW: f32 = 28.;
+const WIDTH: f32 = 236.;
+const ROW: f32 = 26.;
 const SEPARATOR: f32 = 9.;
 const PADDING: f32 = 5.;
 const BORDER: f32 = 1.;
@@ -402,12 +404,12 @@ impl Workspace {
             .p(px(PADDING))
             .flex()
             .flex_col()
-            .rounded(px(9.))
+            .rounded(px(8.))
             .border_1()
-            .border_color(rgb(0xcfd4dc))
-            .bg(rgb(0xffffff))
-            .shadow_lg()
-            .text_size(px(12.))
+            .border_color(rgb(LINE_STRONG))
+            .bg(rgb(SURFACE))
+            .shadow(pop_shadow())
+            .text_size(px(12.5))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
         for (index, entry) in entries.iter().enumerate() {
@@ -424,34 +426,50 @@ impl Workspace {
             };
             let highlighted = item.enabled && active == Some(index);
             let color = match (item.enabled, item.danger) {
-                (false, _) => 0xa9adb5,
-                (true, true) => 0xa63136,
-                (true, false) => 0x23252a,
+                (false, _) => DISABLED,
+                (true, true) => DANGER,
+                (true, false) => INK,
             };
-            let trailing = if matches!(item.target, Target::Submenu(_)) {
-                "›"
-            } else {
-                item.shortcut
-            };
+            // A fixed column, so labels do not move when one is checked.
+            let check = div().w(px(13.)).flex_shrink_0().when(item.checked, |slot| {
+                slot.child(glyph(
+                    icons::CHECK,
+                    13.,
+                    if item.enabled { ACCENT } else { DISABLED },
+                ))
+            });
             panel = panel.child(
                 div()
                     .id((if nested { "submenu-row" } else { "menu-row" }, index))
                     .h(px(ROW))
                     .flex_shrink_0()
-                    .px_2()
+                    .pl(px(6.))
+                    .pr_2()
                     .flex()
                     .items_center()
                     .gap_2()
                     .rounded(px(5.))
                     .text_color(rgb(color))
                     .when(highlighted, |row| {
-                        row.bg(rgb(if item.danger { 0xf6e7e9 } else { 0xe3e8f1 }))
+                        row.bg(rgb(if item.danger {
+                            DANGER_TINT
+                        } else {
+                            ACCENT_TINT
+                        }))
                     })
+                    .child(check)
                     .child(text(item.label.clone()).flex_1().min_w_0().truncate())
-                    .when(item.checked, |row| {
-                        row.child(text("✓").font_weight(FontWeight::SEMIBOLD))
+                    .map(|row| {
+                        if matches!(item.target, Target::Submenu(_)) {
+                            row.child(glyph(icons::CHEVRON_RIGHT, 13., INK3))
+                        } else {
+                            row.child(
+                                text(item.shortcut)
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(INK3)),
+                            )
+                        }
                     })
-                    .child(text(trailing).text_color(rgb(MUTED)))
                     .when(item.enabled, |row| {
                         row.cursor_pointer()
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {

@@ -1,6 +1,7 @@
 mod branding;
 mod context_menu;
 mod group_ui;
+mod host_editor;
 mod host_trust;
 mod hosts;
 mod icons;
@@ -15,8 +16,11 @@ mod ssh;
 mod system;
 mod terminal;
 mod text_field;
+mod theme;
+mod toast;
 mod ui;
 mod vault;
+mod widgets;
 mod window_chrome;
 mod workspace;
 

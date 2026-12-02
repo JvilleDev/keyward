@@ -12,6 +12,11 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
 
+use crate::{
+    theme::{ACCENT, DANGER, INK, INK3, LINE_STRONG, SURFACE},
+    widgets::{MONO, halo},
+};
+
 actions!(
     keyward_text_field,
     [
@@ -49,6 +54,12 @@ pub(crate) struct TextField {
     last_bounds: Option<Bounds<Pixels>>,
     scroll_x: Pixels,
     is_selecting: bool,
+    /// Drawn without its own box, inside a container that has one.
+    pub(crate) bare: bool,
+    /// Marked as the field an error is about.
+    pub(crate) invalid: bool,
+    /// For addresses, user names and other things that get copied.
+    pub(crate) monospaced: bool,
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -112,6 +123,9 @@ impl TextField {
             last_bounds: None,
             scroll_x: px(0.),
             is_selecting: false,
+            bare: false,
+            invalid: false,
+            monospaced: false,
         }
     }
 
@@ -582,7 +596,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if input.content.is_empty() {
-            (input.placeholder.clone(), rgb(0x707680).into())
+            (input.placeholder.clone(), rgb(INK3).into())
         } else if input.masked {
             (
                 "•".repeat(input.content.chars().count()).into(),
@@ -722,21 +736,36 @@ impl Element for TextElement {
 
 impl Render for TextField {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let invalid = self.invalid;
         div()
             .flex()
             .w_full()
             .min_w_0()
-            .h(px(34.))
             .items_center()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(0xdce0e5))
-            .focus(|style| style.border_color(rgb(0x697687)))
-            .bg(rgb(0xfcfcfd))
-            .text_color(rgb(0x292e36))
+            .text_color(rgb(INK))
             .line_height(px(20.))
             .text_size(px(13.))
-            .px_3()
+            .when(self.monospaced, |field| {
+                field.font_family(MONO).text_size(px(12.5))
+            })
+            .map(|field| {
+                if self.bare {
+                    field.h(px(28.))
+                } else {
+                    field
+                        .h(px(32.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(if invalid { DANGER } else { LINE_STRONG }))
+                        .bg(rgb(SURFACE))
+                        .when(invalid, |field| field.shadow(halo(DANGER)))
+                        .focus(move |style| {
+                            let color = if invalid { DANGER } else { ACCENT };
+                            style.border_color(rgb(color)).shadow(halo(color))
+                        })
+                }
+            })
             .overflow_hidden()
             .key_context("KeywardTextField")
             .track_focus(&self.focus_handle(cx))

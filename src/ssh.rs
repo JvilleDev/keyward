@@ -3,10 +3,7 @@
 use std::{
     fmt,
     path::PathBuf,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -22,7 +19,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use crate::{
-    host_trust::{Trust, TrustStore},
+    host_trust::{Conflict, Trust, TrustStore},
     system,
     vault::Vault,
 };
@@ -30,7 +27,7 @@ use crate::{
 pub(crate) const INITIAL_COLS: u16 = 80;
 pub(crate) const INITIAL_ROWS: u16 = 24;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
 const QUEUE_SIZE: usize = 64;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const PROBE_LIMIT: usize = 16 * 1024;
@@ -78,7 +75,7 @@ pub(crate) enum Event {
     Connected,
     System(&'static str),
     Data(Vec<u8>),
-    Ended(Result<(), String>),
+    Ended(Result<(), Failure>),
 }
 
 pub(crate) struct Session {
@@ -139,8 +136,23 @@ struct Client {
     trust: TrustStore,
     events: mpsc::Sender<Event>,
     cancelled: watch::Receiver<bool>,
-    /// Set when the server key is not accepted, so callers do not retry.
-    refused: Arc<AtomicBool>,
+    /// Why the server key was not accepted, when that ended the connection.
+    cause: Arc<Mutex<Option<Failure>>>,
+}
+
+impl Client {
+    /// Records why the key was refused; russh only carries text back.
+    fn refuse(&self, message: impl Into<String>, retry: bool, reason: Reason) -> TransportError {
+        let message = message.into();
+        if let Ok(mut cause) = self.cause.lock() {
+            *cause = Some(Failure {
+                message: message.clone(),
+                retry,
+                reason,
+            });
+        }
+        TransportError(message)
+    }
 }
 
 impl client::Handler for Client {
@@ -150,16 +162,27 @@ impl client::Handler for Client {
         &mut self,
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        match self
+        let trust = self
             .trust
             .check(&self.hostname, self.port, key)
-            .map_err(TransportError)?
-        {
+            .map_err(|e| {
+                if key.certificate().is_some() {
+                    self.refuse(e, false, Reason::Certificate)
+                } else {
+                    self.refuse(e, true, Reason::Blocked)
+                }
+            })?;
+        match trust {
             Trust::Known => Ok(true),
             Trust::Changed => {
-                self.refused.store(true, Ordering::SeqCst);
-                Err(TransportError(
-                    "La clave del servidor cambió. Se bloqueó la conexión; verifica su identidad antes de actualizar la confianza.".into()
+                let conflict = self
+                    .trust
+                    .conflict(&self.hostname, self.port, key)
+                    .map_err(|e| self.refuse(e, false, Reason::Blocked))?;
+                Err(self.refuse(
+                    "La clave del servidor cambió. Se bloqueó la conexión.",
+                    false,
+                    Reason::KeyChanged(Box::new(conflict)),
                 ))
             }
             Trust::Unknown => {
@@ -175,21 +198,31 @@ impl client::Handler for Client {
                     .map_err(|_| {
                         TransportError("Se canceló la verificación del servidor.".into())
                     })?;
-                let approved = tokio::select! {
-                    result = timeout(VERIFY_TIMEOUT, decision) => result
-                        .map_err(|_| TransportError("Se agotó el tiempo para verificar el servidor.".into()))?
-                        .map_err(|_| TransportError("Se canceló la verificación del servidor.".into()))?,
+                let decision = tokio::select! {
+                    result = timeout(VERIFY_TIMEOUT, decision) => result,
                     _ = self.cancelled.changed() => return Err(TransportError("Se canceló la conexión SSH.".into())),
                 };
+                let approved = decision
+                    .map_err(|_| {
+                        self.refuse(
+                            "Se agotó el tiempo para verificar el servidor.",
+                            true,
+                            Reason::Other,
+                        )
+                    })?
+                    .map_err(|_| {
+                        TransportError("Se canceló la verificación del servidor.".into())
+                    })?;
                 if !approved {
-                    self.refused.store(true, Ordering::SeqCst);
-                    return Err(TransportError(
-                        "No se autorizó la clave del servidor.".into(),
+                    return Err(self.refuse(
+                        "No se autorizó la clave del servidor.",
+                        false,
+                        Reason::Other,
                     ));
                 }
                 self.trust
                     .remember(&self.hostname, self.port, key)
-                    .map_err(TransportError)?;
+                    .map_err(|e| self.refuse(e, false, Reason::Blocked))?;
                 Ok(true)
             }
         }
@@ -381,7 +414,7 @@ async fn authenticate(
     if accepted {
         Ok(())
     } else {
-        Err("El servidor rechazó las credenciales SSH.".into())
+        Err(REJECTED.into())
     }
 }
 
@@ -445,17 +478,47 @@ async fn confirmation(
     .map_err(|_| format!("El servidor no confirmó {request} a tiempo."))?
 }
 
+const REJECTED: &str = "El servidor rechazó las credenciales SSH.";
+
+/// What kind of trouble ended a connection, so each can be explained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Reason {
+    /// The server was not reached, or the negotiation broke down.
+    Network,
+    Credentials,
+    /// The server presented a different key than the recorded one.
+    KeyChanged(Box<Conflict>),
+    /// The server identifies itself with a host certificate.
+    Certificate,
+    /// Its key could not be checked against the records, so nothing was sent.
+    Blocked,
+    Other,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Failure {
     pub(crate) message: String,
     /// Whether trying again unattended is safe: network trouble, never a refused
     /// key or credential, which could get this address banned.
     pub(crate) retry: bool,
+    pub(crate) reason: Reason,
+}
+
+impl<T: Into<String>> From<T> for Failure {
+    fn from(message: T) -> Self {
+        Self {
+            message: message.into(),
+            retry: false,
+            reason: Reason::Other,
+        }
+    }
 }
 
 fn unreachable_server(message: String) -> Failure {
     Failure {
         message,
         retry: true,
+        reason: Reason::Network,
     }
 }
 
@@ -473,14 +536,14 @@ pub(crate) async fn connect(
         ..Default::default()
     };
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let refused = Arc::new(AtomicBool::new(false));
+    let cause = Arc::new(Mutex::new(None));
     let handler = Client {
         hostname: target.hostname.clone(),
         port: target.port,
         trust,
         events: events.clone(),
         cancelled: cancel_rx,
-        refused: refused.clone(),
+        cause: cause.clone(),
     };
     // Allow time for the user's host-key decision without weakening the TCP timeout.
     let socket = timed(
@@ -509,17 +572,32 @@ pub(crate) async fn connect(
     )
     .await
     .map_err(|_| unreachable_server("Se agotó el tiempo al negociar la conexión SSH.".to_string()))?
-    .map_err(|e| Failure {
-        message: format!("No se pudo verificar o negociar el servidor SSH: {e}"),
-        retry: !refused.load(Ordering::SeqCst),
+    .map_err(|e| {
+        cause
+            .lock()
+            .ok()
+            .and_then(|mut cause| cause.take())
+            .unwrap_or_else(|| {
+                unreachable_server(format!(
+                    "No se pudo verificar o negociar el servidor SSH: {e}"
+                ))
+            })
     })?;
     let mut connection = Connection(Some(handle), Some(socket_guard));
     let handle = connection.0.as_mut().expect("connection owns its handle");
     authenticate(handle, target.username, target.auth, events)
         .await
-        .map_err(|message| Failure {
-            message,
-            retry: false,
+        .map_err(|message| {
+            let reason = if message == REJECTED {
+                Reason::Credentials
+            } else {
+                Reason::Other
+            };
+            Failure {
+                message,
+                retry: false,
+                reason,
+            }
         })?;
     Ok(connection)
 }
@@ -528,10 +606,8 @@ async fn setup(
     target: Target,
     trust: TrustStore,
     events: &mpsc::Sender<Event>,
-) -> Result<(Connection, Channel<client::Msg>), String> {
-    let connection = connect(target, trust, events)
-        .await
-        .map_err(|failure| failure.message)?;
+) -> Result<(Connection, Channel<client::Msg>), Failure> {
+    let connection = connect(target, trust, events).await?;
     let handle = connection.0.as_ref().expect("connection owns its handle");
     let mut channel = timed(
         "No se pudo abrir el canal SSH",
@@ -566,7 +642,7 @@ async fn run(
     trust: TrustStore,
     commands: &mut mpsc::Receiver<Command>,
     events: &mpsc::Sender<Event>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let mut detecting = target.detect_system;
     let setup = setup(target, trust, events);
     tokio::pin!(setup);
@@ -577,7 +653,7 @@ async fn run(
             command = commands.recv() => match command {
                 Some(Command::Close) | None => return Ok(()),
                 Some(command) if pending.len() < QUEUE_SIZE => pending.push_back(command),
-                Some(_) => return Err("Hay demasiadas entradas pendientes durante la conexión SSH.".into()),
+                Some(_) => return Err(Failure::from("Hay demasiadas entradas pendientes durante la conexión SSH.")),
             },
             _ = events.closed() => return Ok(()),
         }
@@ -602,8 +678,8 @@ async fn run(
                             timed("No se pudo entregar la salida de la terminal", events.send(Event::Data(data.to_vec()))).await?;
                         }
                         Some(ChannelMsg::ExitStatus { exit_status: status }) => exit_status = status,
-                        Some(ChannelMsg::ExitSignal { signal_name, .. }) => return Err(format!("El shell remoto terminó por la señal {signal_name:?}.")),
-                        Some(ChannelMsg::Close) | None => return if exit_status == 0 { Ok(()) } else { Err(format!("El shell remoto terminó con código {exit_status}.")) },
+                        Some(ChannelMsg::ExitSignal { signal_name, .. }) => return Err(format!("El shell remoto terminó por la señal {signal_name:?}.").into()),
+                        Some(ChannelMsg::Close) | None => return if exit_status == 0 { Ok(()) } else { Err(format!("El shell remoto terminó con código {exit_status}.").into()) },
                         _ => {}
                     }
                     continue;
@@ -647,7 +723,7 @@ mod tests {
     use super::*;
     use crate::monitor::{self, Update};
     use russh::{ChannelId, Pty, server};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Fixture {
         directory: PathBuf,
@@ -1013,7 +1089,7 @@ mod tests {
             .unwrap();
         let mut session = fixture.start(password());
         assert!(
-            matches!(event(&mut session).await, Event::Ended(Err(error)) if error.contains("cambió"))
+            matches!(event(&mut session).await, Event::Ended(Err(error)) if error.message.contains("cambió") && matches!(error.reason, Reason::KeyChanged(_)))
         );
         assert_eq!(fixture.auth_calls.load(Ordering::SeqCst), 0);
     }
@@ -1024,7 +1100,7 @@ mod tests {
         let mut session = fixture.start(password());
         approve(&mut session).await;
         assert!(
-            matches!(event(&mut session).await, Event::Ended(Err(error)) if error.contains("rechazó"))
+            matches!(event(&mut session).await, Event::Ended(Err(error)) if error.message.contains("rechazó"))
         );
     }
 

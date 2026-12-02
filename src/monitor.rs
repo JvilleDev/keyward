@@ -234,6 +234,10 @@ pub(crate) enum Update {
     },
 }
 
+pub(crate) const UNVERIFIED: &str = "Falta verificar su huella: conéctate una vez a este host.";
+pub(crate) const NEEDS_PASSPHRASE: &str =
+    "Su clave pide frase de paso y el monitor no puede usarla.";
+
 /// Polling stops when this is dropped.
 pub(crate) struct Watch(AbortHandle);
 
@@ -275,10 +279,7 @@ async fn session(
     trust: TrustStore,
     updates: &mpsc::Sender<Update>,
 ) -> Failure {
-    let stop = |message: &str| Failure {
-        message: message.into(),
-        retry: false,
-    };
+    let stop = |message: &str| Failure::from(message);
     let (events, mut challenges) = mpsc::channel(4);
     let connecting = ssh::connect(target.clone(), trust, &events);
     tokio::pin!(connecting);
@@ -289,11 +290,11 @@ async fn session(
             // Nobody is watching to approve a key or type a passphrase.
             Some(challenge) = challenges.recv() => match challenge {
                 Event::Verify { reply, .. } => {
-                    unattended = Some("Falta verificar su huella: conéctate una vez a este host.");
+                    unattended = Some(UNVERIFIED);
                     let _ = reply.send(false);
                 }
                 Event::Passphrase(reply) => {
-                    unattended = Some("Su clave pide frase de paso y el monitor no puede usarla.");
+                    unattended = Some(NEEDS_PASSPHRASE);
                     let _ = reply.send(None);
                 }
                 _ => {}
@@ -322,6 +323,7 @@ async fn session(
                 return Failure {
                     message,
                     retry: true,
+                    reason: ssh::Reason::Network,
                 };
             }
         };

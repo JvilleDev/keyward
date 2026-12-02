@@ -36,20 +36,34 @@ pub(crate) enum Action {
     CloseOtherSessions(u64),
 }
 
-/// A command that reaches this host from a shell. Quoted because it gets pasted into one.
-fn ssh_command(host: &str, port: u16, username: Option<&str>) -> String {
-    let destination = match username {
-        Some(username) => format!("{username}@{host}"),
-        None => host.to_owned(),
-    };
-    let plain = destination
+/// One argument as it must be typed into a shell.
+fn quoted(argument: String) -> String {
+    let plain = argument
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "@._-:".contains(c));
-    let destination = if plain {
-        destination
+    if plain {
+        argument
     } else {
-        format!("'{}'", destination.replace('\'', r"'\''"))
+        format!("'{}'", argument.replace('\'', r"'\''"))
+    }
+}
+
+/// The command that removes an address from `known_hosts`.
+pub(crate) fn keygen_removal(host: &str, port: u16) -> String {
+    let entry = if port == 22 {
+        host.to_owned()
+    } else {
+        format!("[{host}]:{port}")
     };
+    format!("ssh-keygen -R {}", quoted(entry))
+}
+
+/// A command that reaches this host from a shell. Quoted because it gets pasted into one.
+pub(crate) fn ssh_command(host: &str, port: u16, username: Option<&str>) -> String {
+    let destination = quoted(match username {
+        Some(username) => format!("{username}@{host}"),
+        None => host.to_owned(),
+    });
     if port == 22 {
         format!("ssh {destination}")
     } else {
@@ -298,5 +312,13 @@ mod tests {
             "ssh 'a;reboot@example.org'"
         );
         assert_eq!(ssh_command("h", 22, Some("o'x")), r"ssh 'o'\''x@h'");
+        assert_eq!(
+            keygen_removal("example.org", 22),
+            "ssh-keygen -R example.org"
+        );
+        assert_eq!(
+            keygen_removal("example.org", 2222),
+            "ssh-keygen -R '[example.org]:2222'"
+        );
     }
 }

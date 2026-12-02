@@ -1,14 +1,17 @@
 use gpui::{
-    App, AppContext, Div, FontWeight, KeyBinding, Menu, MenuItem, MouseButton, Pixels, Window,
-    actions, div, img, prelude::*, px, rgb, svg,
+    App, Div, FontWeight, KeyBinding, Menu, MenuItem, MouseButton, Pixels, Window, actions, div,
+    img, prelude::*, px, rgb, svg,
 };
 
 use crate::{
     branding, icons,
     motion::{Activate, MotionFrame, Palette},
+    theme::{CHROME, INK2, LINE},
+    widgets::tip,
+    workspace::Workspace,
 };
 
-actions!(keyward_window, [Close, Minimize, Zoom]);
+actions!(keyward_window, [Close, Minimize, Zoom, CloseTabOrWindow]);
 
 #[derive(Clone, Copy)]
 enum Control {
@@ -52,16 +55,21 @@ impl WindowChrome {
         window: &mut Window,
         cx: &mut App,
     ) -> Div {
-        let mut controls = div().flex().flex_shrink_0().items_center().gap_1().pr_3();
+        let mut controls = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .pr_2();
         for control in [Control::Minimize, Control::Zoom, Control::Close] {
             controls = controls.child(window_button(control, motion, window, cx));
         }
 
-        let title = drag_region(div().h_full().flex().items_center().gap_2().pl_4())
-            .child(img(branding::titlebar_icon()).size(px(26.)).flex_shrink_0())
+        let title = drag_region(div().h_full().flex().items_center().gap_2().pl(px(14.)))
+            .child(img(branding::titlebar_icon()).size(px(22.)).flex_shrink_0())
             .child(
                 div()
-                    .text_size(px(14.))
+                    .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Keyward"),
             );
@@ -76,7 +84,7 @@ impl WindowChrome {
                         .w(sidebar_width)
                         .flex_shrink_0()
                         .border_r_1()
-                        .border_color(rgb(0xdce0e5)),
+                        .border_color(rgb(LINE)),
                 )
                 .child(bar)
                 .child(drag_region(div().flex_1().min_w(px(52.)).h_full())),
@@ -84,22 +92,23 @@ impl WindowChrome {
         };
 
         div()
-            .h(px(48.))
+            .h(px(44.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .border_b_1()
-            .border_color(rgb(0xdce0e5))
-            .bg(rgb(0xeff0f3))
+            .border_color(rgb(LINE))
+            .bg(rgb(CHROME))
             .child(center)
             .child(controls)
     }
 
     pub(crate) fn bind_keys(cx: &mut App) {
         cx.bind_keys([
-            KeyBinding::new("cmd-w", Close, None),
+            KeyBinding::new("cmd-w", CloseTabOrWindow, None),
             KeyBinding::new("cmd-m", Minimize, None),
         ]);
+        cx.on_action(|_: &CloseTabOrWindow, cx| close_tab_or_window(cx));
         cx.on_action(|_: &Close, cx| perform_active(Control::Close, cx));
         cx.on_action(|_: &Minimize, cx| perform_active(Control::Minimize, cx));
         cx.on_action(|_: &Zoom, cx| perform_active(Control::Zoom, cx));
@@ -128,6 +137,24 @@ fn drag_region(region: Div) -> Div {
     })
 }
 
+/// ⌘W closes the session in view; anywhere else, the window.
+fn close_tab_or_window(cx: &mut App) {
+    if let Some(handle) = cx
+        .active_window()
+        .and_then(|handle| handle.downcast::<Workspace>())
+    {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |workspace, window, cx| {
+                if !workspace.close_current_session(window, cx) {
+                    window.remove_window();
+                }
+            });
+        });
+    } else {
+        perform_active(Control::Close, cx);
+    }
+}
+
 fn perform_active(control: Control, cx: &mut App) {
     if let Some(handle) = cx.active_window() {
         cx.defer(move |cx| {
@@ -150,41 +177,33 @@ fn window_button(
     motion
         .surface(
             control.icon(),
-            Palette::new(0xeff0f3, hover, active),
+            Palette::new(CHROME, hover, active),
             true,
             window,
             cx,
         )
-        .size(px(31.))
+        .size(px(28.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.))
+        .rounded(px(6.))
         .border_1()
-        .border_color(rgb(0xeff0f3))
+        .border_color(rgb(CHROME))
         .child(
             svg()
                 .path(control.icon())
-                .size(px(16.))
-                .text_color(rgb(0x555d69)),
+                .size(px(15.))
+                .text_color(rgb(INK2)),
         )
         .on_activate(move |_, window, _| control.perform(window))
-        .tooltip(move |_, cx| cx.new(|_| ControlTooltip(control.label())).into())
-}
-
-struct ControlTooltip(&'static str);
-
-impl Render for ControlTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-        div()
-            .rounded(px(6.))
-            .px_2()
-            .py_1()
-            .text_xs()
-            .text_color(rgb(0xffffff))
-            .bg(rgb(0x343942))
-            .child(self.0)
-    }
+        .tooltip(tip(
+            control.label(),
+            match control {
+                Control::Minimize => Some("⌘M"),
+                Control::Zoom => None,
+                Control::Close => Some("⌘W"),
+            },
+        ))
 }
 
 #[cfg(target_os = "macos")]

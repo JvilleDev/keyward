@@ -11,13 +11,14 @@ use gpui::{
 use crate::{
     context_menu::ContextMenu,
     group_ui::GroupEditor,
-    host_trust::TrustStore,
+    host_trust::{Pin, TrustStore},
     hosts::{Host, HostAuth, HostStore},
     identities::Identity,
     identity_ui::IdentityEditor,
     monitor_ui::Monitor,
     session_ui::Sessions,
     text_field::{TextChanged, TextField},
+    toast::Toast,
     vault::Vault,
     window_chrome::WindowChrome,
 };
@@ -43,11 +44,42 @@ pub(crate) enum View {
     Identities,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Filter {
-    All,
-    Managed,
-    OpenSsh,
+/// The field a form error is about, so it shows next to it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Field {
+    Name,
+    Address,
+    Port,
+    User,
+    Identity,
+    Key,
+    GroupName,
+    IdentityName,
+    IdentityUser,
+    Password,
+}
+
+pub(crate) struct FormError {
+    /// `None` when it concerns the form as a whole.
+    pub(crate) field: Option<Field>,
+    pub(crate) message: String,
+}
+
+impl<T: Into<String>> From<T> for FormError {
+    fn from(message: T) -> Self {
+        Self {
+            field: None,
+            message: message.into(),
+        }
+    }
+}
+
+/// A failure with no form to show it.
+pub(crate) struct Alert {
+    pub(crate) title: String,
+    pub(crate) detail: String,
+    /// Host whose settings would fix it.
+    pub(crate) host: Option<i64>,
 }
 
 pub(crate) struct Editor {
@@ -60,6 +92,10 @@ pub(crate) struct Editor {
     pub(crate) method: HostMethod,
     pub(crate) identity: Option<i64>,
     pub(crate) key: Option<PathBuf>,
+    /// Typing the name of a group that does not exist yet.
+    pub(crate) new_group: bool,
+    /// A saved host that only lacks a way in; saving it connects.
+    pub(crate) configuring: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,13 +121,21 @@ pub(crate) struct Workspace {
     /// Last selected host, still drawn while the details panel closes.
     pub(crate) inspected: Option<i64>,
     pub(crate) view: View,
-    pub(crate) filter: Filter,
     pub(crate) sort_ascending: bool,
     pub(crate) search: Entity<TextField>,
     pub(crate) focus: FocusHandle,
     pub(crate) editor: Option<Editor>,
-    pub(crate) message: Option<String>,
-    pub(crate) error: Option<String>,
+    pub(crate) toast: Option<Toast>,
+    /// Number of toasts shown so far.
+    pub(crate) toast_serial: u64,
+    pub(crate) error: Option<FormError>,
+    pub(crate) alert: Option<Alert>,
+    /// Saved fingerprint of the host in the details panel, keyed by its address.
+    pub(crate) pin: Option<((String, u16), Result<Pin, String>)>,
+    /// Connect once the host being saved is stored.
+    pub(crate) connect_after_save: bool,
+    /// Host to connect to from the next frame, which has the window at hand.
+    pub(crate) pending_connect: Option<i64>,
     pub(crate) confirm_delete: bool,
     pub(crate) saving: bool,
     pub(crate) ssh: Sessions,
@@ -109,6 +153,7 @@ pub(crate) enum Change {
         assign: Option<i64>,
     },
     DeleteGroup(String),
+    DeleteIdentity(i64),
 }
 
 impl Workspace {
@@ -120,7 +165,11 @@ impl Workspace {
         trust: TrustStore,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| TextField::new("", "Buscar hosts…", cx));
+        let search = cx.new(|cx| {
+            let mut field = TextField::new("", "Buscar hosts", cx);
+            field.bare = true;
+            field
+        });
         cx.subscribe(&search, |workspace, _, _: &TextChanged, cx| {
             workspace.reconcile_selection(cx);
             cx.notify();
@@ -140,13 +189,17 @@ impl Workspace {
             selected: None,
             inspected: None,
             view: View::Hosts,
-            filter: Filter::All,
             sort_ascending: true,
             search,
             focus: cx.focus_handle(),
             editor: None,
-            message: None,
+            toast: None,
+            toast_serial: 0,
             error: None,
+            alert: None,
+            pin: None,
+            connect_after_save: false,
+            pending_connect: None,
             confirm_delete: false,
             saving: false,
             ssh: Sessions::new(trust),
@@ -210,9 +263,6 @@ impl Workspace {
     }
 
     pub(crate) fn visible_hosts(&self, cx: &App) -> Vec<Host> {
-        if self.filter == Filter::OpenSsh {
-            return Vec::new();
-        }
         let query = self.search.read(cx).value().trim().to_lowercase();
         let mut matching: Vec<_> = self
             .hosts
@@ -273,7 +323,9 @@ impl Workspace {
         }
         self.view = view;
         self.dismiss_editor();
-        self.message = None;
+        self.toast = None;
+        self.alert = None;
+        self.pin = None;
         if view == View::Monitor {
             self.start_monitoring(cx);
         } else {
@@ -313,14 +365,63 @@ impl Workspace {
         .detach();
     }
 
-    pub(crate) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        if self.saving || self.filter == filter {
-            return;
-        }
-        self.filter = filter;
-        self.dismiss_editor();
-        self.reconcile_selection(cx);
+    /// Shows why something failed where no form can.
+    pub(crate) fn report(
+        &mut self,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        host: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.alert = Some(Alert {
+            title: title.into(),
+            detail: detail.into(),
+            host,
+        });
         cx.notify();
+    }
+
+    /// Points a form error at one of its fields.
+    pub(crate) fn reject(
+        &mut self,
+        field: Field,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = Some(FormError {
+            field: Some(field),
+            message: message.into(),
+        });
+        cx.notify();
+    }
+
+    /// The error to draw under `field`, if that is what failed.
+    pub(crate) fn error_for(&self, field: Field) -> Option<gpui::SharedString> {
+        self.error
+            .as_ref()
+            .filter(|error| error.field == Some(field))
+            .map(|error| error.message.clone().into())
+    }
+
+    /// The error that belongs to no field.
+    pub(crate) fn form_error(&self) -> Option<gpui::SharedString> {
+        self.error
+            .as_ref()
+            .filter(|error| error.field.is_none())
+            .map(|error| error.message.clone().into())
+    }
+
+    /// Reads the saved fingerprint of an address once, not on every frame.
+    pub(crate) fn pin_for(&mut self, hostname: &str, port: u16) -> Result<Pin, String> {
+        if let Some(((cached, cached_port), pin)) = &self.pin
+            && cached == hostname
+            && *cached_port == port
+        {
+            return pin.clone();
+        }
+        let pin = self.ssh.trust.status(hostname, port);
+        self.pin = Some(((hostname.to_owned(), port), pin.clone()));
+        pin
     }
 
     pub(crate) fn select_host(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -329,7 +430,9 @@ impl Workspace {
         }
         self.selected = Some(id);
         self.dismiss_editor();
-        self.message = None;
+        self.toast = None;
+        self.alert = None;
+        self.pin = None;
         cx.notify();
     }
 
@@ -354,13 +457,20 @@ impl Workspace {
         }
         self.view = View::Hosts;
         self.stop_monitoring();
-        if self.filter == Filter::OpenSsh {
-            self.filter = Filter::All;
-        }
         self.dismiss_editor();
-        self.message = None;
+        self.toast = None;
+        self.alert = None;
         let auth = host.as_ref().and_then(|host| host.auth.as_ref());
+        let monospaced = |value: String, placeholder: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut field = TextField::new(value, placeholder, cx);
+                field.monospaced = true;
+                field
+            })
+        };
         let editor = Editor {
+            new_group: false,
+            configuring: host.is_some() && auth.is_none(),
             id: host.as_ref().map(|host| host.id),
             name: cx.new(|cx| {
                 TextField::new(
@@ -371,34 +481,28 @@ impl Workspace {
                     cx,
                 )
             }),
-            hostname: cx.new(|cx| {
-                TextField::new(
-                    host.as_ref()
-                        .map(|host| host.hostname.clone())
-                        .unwrap_or_default(),
-                    "servidor.example.net",
-                    cx,
-                )
-            }),
-            username: cx.new(|cx| {
-                TextField::new(
-                    host.as_ref()
-                        .and_then(|host| host.username.clone())
-                        .unwrap_or_default(),
-                    "Usuario de SSH",
-                    cx,
-                )
-            }),
-            port: cx.new(|cx| {
-                TextField::new(
-                    host.as_ref()
-                        .map(|host| host.port)
-                        .unwrap_or(22)
-                        .to_string(),
-                    "22",
-                    cx,
-                )
-            }),
+            hostname: monospaced(
+                host.as_ref()
+                    .map(|host| host.hostname.clone())
+                    .unwrap_or_default(),
+                "servidor.example.net",
+                cx,
+            ),
+            username: monospaced(
+                host.as_ref()
+                    .and_then(|host| host.username.clone())
+                    .unwrap_or_default(),
+                "Tu usuario de macOS",
+                cx,
+            ),
+            port: monospaced(
+                host.as_ref()
+                    .map(|host| host.port)
+                    .unwrap_or(22)
+                    .to_string(),
+                "22",
+                cx,
+            ),
             group: cx.new(|cx| {
                 TextField::new(
                     host.as_ref()
@@ -506,6 +610,7 @@ impl Workspace {
             return;
         };
         let read = |field: &Entity<TextField>| field.read(cx).value().trim().to_owned();
+        let configuring = editor.configuring;
         let values = validate_host(
             editor.id,
             read(&editor.name),
@@ -521,14 +626,14 @@ impl Workspace {
                     let id = editor
                         .identity
                         .filter(|id| self.identity(*id).is_some())
-                        .ok_or("Selecciona una identidad SSH.")?;
+                        .ok_or((Field::Identity, "Selecciona una identidad SSH."))?;
                     HostAuth::Identity(id)
                 }
                 HostMethod::Key => HostAuth::Key(
                     editor
                         .key
                         .clone()
-                        .ok_or("Elige el archivo de la clave privada.")?,
+                        .ok_or((Field::Key, "Elige el archivo de la clave privada."))?,
                 ),
             });
             if editor.method != HostMethod::Identity
@@ -537,16 +642,16 @@ impl Workspace {
                     .as_deref()
                     .is_some_and(|name| !valid_username(name))
             {
-                return Err("Escribe un usuario de SSH válido.");
+                return Err((Field::User, "Escribe un usuario de SSH válido."));
             }
             Ok(host)
         });
         match values {
-            Ok(host) => self.apply_change(Change::Save(host), cx),
-            Err(message) => {
-                self.error = Some(message.into());
-                cx.notify();
+            Ok(host) => {
+                self.connect_after_save = configuring;
+                self.apply_change(Change::Save(host), cx)
             }
+            Err((field, message)) => self.reject(field, message, cx),
         }
     }
 
@@ -554,7 +659,7 @@ impl Workspace {
         if !self.saving && self.selected.is_some() {
             self.confirm_delete = true;
             self.error = None;
-            self.message = None;
+            self.toast = None;
             cx.notify();
         }
     }
@@ -579,7 +684,8 @@ impl Workspace {
     pub(crate) fn apply_change(&mut self, change: Change, cx: &mut Context<Self>) {
         self.saving = true;
         self.error = None;
-        self.message = None;
+        self.alert = None;
+        self.toast = None;
         cx.notify();
 
         let store = self.store.clone();
@@ -603,23 +709,29 @@ impl Workspace {
                         if this.group.is_some() {
                             this.group = host.group.clone();
                         }
+                        this.pin = None;
+                        let name = host.name.clone();
                         if let Some(existing) =
                             this.hosts.iter_mut().find(|item| item.id == host.id)
                         {
                             *existing = host;
-                            this.message = Some("Cambios guardados".into());
+                            this.announce(format!("Cambios guardados en {name}"), cx);
                         } else {
                             this.hosts.push(host);
-                            this.message = Some("Host añadido".into());
+                            this.announce(format!("Host añadido: {name}"), cx);
                         }
                         this.reconcile_selection(cx);
                         this.monitor_new_host(id, cx);
+                        if std::mem::take(&mut this.connect_after_save) {
+                            this.pending_connect = Some(id);
+                        }
                     }
                     Ok(Change::Delete(id)) => {
+                        let name = this.host_name(id);
                         this.hosts.retain(|host| host.id != id);
                         this.dismiss_editor();
                         this.reconcile_selection(cx);
-                        this.message = Some("Host eliminado".into());
+                        this.announce(format!("{name} eliminado"), cx);
                     }
                     Ok(Change::Assign(host)) => {
                         this.include_group(host.group.as_deref());
@@ -631,10 +743,11 @@ impl Workspace {
                         {
                             this.dismiss_editor();
                         }
-                        this.message = Some(match &host.group {
-                            Some(group) => format!("Host movido a {group}"),
-                            None => "Host sin grupo".into(),
-                        });
+                        let moved = match &host.group {
+                            Some(group) => format!("{} movido a {group}", host.name),
+                            None => format!("{} quedó sin grupo", host.name),
+                        };
+                        this.announce(moved, cx);
                         if let Some(existing) =
                             this.hosts.iter_mut().find(|item| item.id == host.id)
                         {
@@ -662,7 +775,7 @@ impl Workspace {
                             this.group = Some(name.clone());
                         }
                         this.reconcile_selection(cx);
-                        this.message = Some("Grupo guardado".into());
+                        this.announce(format!("Grupo «{name}» guardado"), cx);
                         if let Some(id) = assign {
                             this.assign_group(id, Some(name), cx);
                         }
@@ -677,16 +790,42 @@ impl Workspace {
                         }
                         this.group = None;
                         this.reconcile_selection(cx);
-                        this.message = Some("Grupo eliminado".into());
+                        this.announce(format!("Grupo «{name}» eliminado"), cx);
+                    }
+                    Ok(Change::DeleteIdentity(id)) => {
+                        let name = this
+                            .identity(id)
+                            .map(|identity| identity.name.clone())
+                            .unwrap_or_default();
+                        this.dismiss_editor();
+                        this.identities.retain(|identity| identity.id != id);
+                        this.announce(format!("Identidad «{name}» eliminada"), cx);
                     }
                     Err(error) => {
-                        this.error = Some(format!("No se pudo guardar el cambio. {error}"))
+                        this.connect_after_save = false;
+                        if this.editor.is_some()
+                            || this.group_editor.is_some()
+                            || this.identity_editor.is_some()
+                        {
+                            this.error =
+                                Some(format!("No se pudo guardar el cambio. {error}").into());
+                        } else {
+                            this.report("No se pudo guardar el cambio", error, None, cx);
+                        }
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(crate) fn host_name(&self, id: i64) -> String {
+        self.hosts
+            .iter()
+            .find(|host| host.id == id)
+            .map(|host| host.name.clone())
+            .unwrap_or_default()
     }
 
     fn include_group(&mut self, group: Option<&str>) {
@@ -722,9 +861,6 @@ impl Workspace {
             return;
         }
         self.switch_view(View::Hosts, cx);
-        if self.filter == Filter::OpenSsh {
-            self.set_filter(Filter::All, cx);
-        }
         self.search.read(cx).focus_handle(cx).focus(window);
     }
 
@@ -744,6 +880,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A session waiting for an answer takes Escape as "no".
+        if self.view == View::Sessions && self.cancel_pending_session(window, cx) {
+            return;
+        }
+        self.alert = None;
         // With nothing else to dismiss, Escape closes the host details.
         if !self.saving
             && self.view == View::Hosts
@@ -811,6 +952,10 @@ impl Change {
                 store.delete_group(&name).map_err(storage_error)?;
                 Ok(Self::DeleteGroup(name))
             }
+            Self::DeleteIdentity(id) => {
+                store.delete_identity(id)?;
+                Ok(Self::DeleteIdentity(id))
+            }
         }
     }
 }
@@ -826,9 +971,9 @@ fn validate_host(
     username: String,
     port: &str,
     group: String,
-) -> Result<Host, &'static str> {
+) -> Result<Host, (Field, &'static str)> {
     if name.is_empty() {
-        return Err("Escribe un nombre para identificar el host.");
+        return Err((Field::Name, "Escribe un nombre para identificar el host."));
     }
     if hostname.is_empty()
         || hostname.starts_with('-')
@@ -837,13 +982,16 @@ fn validate_host(
             .any(|ch| ch.is_whitespace() || ch.is_control())
         || hostname.contains(['/', '@', '\\'])
     {
-        return Err("Escribe una dirección válida, sin espacios, protocolo ni usuario.");
+        return Err((
+            Field::Address,
+            "Escribe una dirección válida, sin espacios, protocolo ni usuario.",
+        ));
     }
     let port = port
         .parse::<u16>()
         .ok()
         .filter(|&port| port != 0)
-        .ok_or("El puerto debe ser un número entre 1 y 65535.")?;
+        .ok_or((Field::Port, "El puerto debe ser un número entre 1 y 65535."))?;
 
     Ok(Host {
         id: id.unwrap_or_default(),

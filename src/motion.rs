@@ -249,7 +249,7 @@ impl MotionFrame {
         element
             .key_context("KeywardControl")
             .track_focus(&local.focus)
-            .focus(|style| style.border_color(rgb(0x6f7d94)))
+            .focus(|style| style.border_color(rgb(crate::theme::ACCENT)))
             .on_hover(move |hovered, _, cx| {
                 hover.update(cx, |state, cx| {
                     if state.pointer.hovered != *hovered {
@@ -338,6 +338,11 @@ impl MotionFrame {
         self.animating.set(true);
         let elapsed = self.now.saturating_duration_since(*EPOCH);
         (elapsed.as_secs_f64() / period.as_secs_f64()).fract() as f32
+    }
+
+    /// `pulse` for something that may be waiting, full opacity otherwise.
+    pub(crate) fn cycle_if(&self, waiting: bool) -> f32 {
+        if waiting { self.pulse() } else { 1. }
     }
 
     /// A slow breathing opacity for things that are waiting.
