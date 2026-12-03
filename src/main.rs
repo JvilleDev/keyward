@@ -20,6 +20,8 @@ mod monitor_ui;
 mod motion;
 mod prompt;
 mod session_ui;
+mod setup;
+mod setup_ui;
 mod ssh;
 mod system;
 mod terminal;
@@ -39,14 +41,36 @@ use gpui::{App, AppContext, Application, TitlebarOptions, WindowBounds, WindowOp
 use hosts::HostStore;
 use workspace::Workspace;
 
+/// Installs or uninstalls, in its window unless asked to be quiet.
+fn run_setup(request: setup::Request) -> Result<(), Box<dyn std::error::Error>> {
+    let folder = setup::folder(&request)?;
+    if !request.quiet {
+        setup_ui::open(request, folder);
+        return Ok(());
+    }
+    match request.task {
+        setup::Task::Install => setup::Install {
+            source: std::env::current_exe()?,
+            folder,
+            desktop: request.desktop,
+        }
+        .run(|_| {})?,
+        setup::Task::Uninstall => setup::uninstall(&folder)?,
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     // An update asks this of a download before installing it: it must touch nothing.
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|argument| argument == "--version")
-    {
+    if arguments.first().is_some_and(|first| first == "--version") {
         println!("{}", update::CURRENT);
         return Ok(());
+    }
+    if setup::available()
+        && let Some(request) = setup::request(&std::env::current_exe()?, &arguments)
+    {
+        return run_setup(request);
     }
     update::clean_up();
     let data_dir = if cfg!(debug_assertions) {

@@ -38,6 +38,9 @@ jobs:
         run: for script in scripts/*.sh; do sh -n "$script"; done
       - name: Empaquetar
         run: ${{ matrix.package }}
+      - name: Probar el instalador
+        if: runner.os == 'Windows'
+        run: pwsh scripts/test-installer.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: Keyward-${{ matrix.name }}

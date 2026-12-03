@@ -12,7 +12,6 @@ use crate::{
     motion::{Activate, MotionFrame, Palette},
     system,
     theme::*,
-    workspace::Workspace,
 };
 
 pub(crate) const MONO: &str = if cfg!(windows) { "Consolas" } else { "Menlo" };
@@ -212,12 +211,12 @@ impl Button {
         self
     }
 
-    pub(crate) fn run(
+    pub(crate) fn run<View: 'static>(
         self,
         motion: &MotionFrame,
         window: &mut Window,
-        cx: &mut Context<Workspace>,
-        action: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+        cx: &mut Context<View>,
+        action: impl Fn(&mut View, &mut Window, &mut Context<View>) + 'static,
     ) -> Stateful<Div> {
         let enabled = self.enabled && !self.working;
         self.element(motion, window, cx).when(enabled, |button| {

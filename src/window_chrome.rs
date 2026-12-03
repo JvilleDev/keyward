@@ -136,7 +136,8 @@ impl WindowChrome {
     }
 }
 
-fn drag_region(region: Div) -> Div {
+/// Moves the window when dragged.
+pub(crate) fn drag_region(region: Div) -> Div {
     let region = if cfg!(windows) {
         region.window_control_area(WindowControlArea::Drag)
     } else {

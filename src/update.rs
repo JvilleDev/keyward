@@ -19,7 +19,7 @@ pub(crate) const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// What each release publishes for this system, next to its `.sha256`.
 const ASSET: &str = if cfg!(windows) {
-    "Keyward-windows-x86_64.zip"
+    "Keyward-windows-x86_64.exe"
 } else if cfg!(target_arch = "aarch64") {
     "Keyward-macos-arm64.zip"
 } else {
@@ -125,7 +125,7 @@ fn system_tool(name: &str) -> Command {
 }
 
 /// Keeps a tool from reading the terminal or opening a console window of its own.
-fn quiet(mut command: Command) -> Command {
+pub(crate) fn quiet(mut command: Command) -> Command {
     command.stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -341,23 +341,20 @@ fn executable(app: &Path) -> PathBuf {
     }
 }
 
-fn unpack(archive: &Path, into: &Path, cancelled: &AtomicBool) -> Result<PathBuf, String> {
+/// The app a download holds: on macOS a zipped bundle, elsewhere the program itself.
+fn unpack(download: &Path, into: &Path, cancelled: &AtomicBool) -> Result<PathBuf, String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(download.to_owned());
+    }
     fs::create_dir_all(into).map_err(|error| format!("No se pudo descomprimir: {error}"))?;
-    let (mut command, name) = if cfg!(target_os = "macos") {
-        let mut command = system_tool("ditto");
-        command.args(["-x", "-k"]).arg(archive).arg(into);
-        (command, "Keyward.app")
-    } else {
-        let mut command = system_tool("tar");
-        command.arg("-xf").arg(archive).arg("-C").arg(into);
-        (command, "keyward.exe")
-    };
+    let mut command = system_tool("ditto");
+    command.args(["-x", "-k"]).arg(download).arg(into);
     run(&mut command, cancelled, || {})?;
-    let app = into.join(name);
+    let app = into.join("Keyward.app");
     if app.exists() {
         Ok(app)
     } else {
-        Err(format!("La descarga no contiene {name}."))
+        Err("La descarga no contiene Keyward.app.".into())
     }
 }
 
@@ -402,7 +399,7 @@ fn remove(path: &Path) -> io::Result<()> {
 
 /// Puts `new` where `destination` is. The old one is moved aside rather than
 /// overwritten: Windows allows renaming a running program, not deleting it.
-fn swap(new: &Path, destination: &Path) -> Result<(), String> {
+pub(crate) fn swap(new: &Path, destination: &Path) -> Result<(), String> {
     let failed = |error: String| format!("No se pudo reemplazar la app: {error}");
     let staged = beside(destination, ".new");
     let old = beside(destination, &format!(".{}.old", std::process::id()));
@@ -467,6 +464,9 @@ pub(crate) fn clean_up() {
             for leftover in leftovers(&destination) {
                 let _ = remove(&leftover);
             }
+        }
+        if !cfg!(debug_assertions) {
+            crate::setup::refresh_registration();
         }
         // Version 0.2 compiled every release here, over a gigabyte of it.
         if !cfg!(debug_assertions)

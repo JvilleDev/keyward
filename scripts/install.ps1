@@ -1,8 +1,8 @@
-# Descarga la ultima version publicada de Keyward y la instala para este usuario.
+# Descarga el instalador de la ultima version de Keyward, lo comprueba y lo ejecuta.
 #
 #   irm https://raw.githubusercontent.com/JvilleDev/keyward/main/scripts/install.ps1 | iex
 #
-# $env:KEYWARD_VERSION = 'v0.3.0' elige una version; $env:KEYWARD_DIR, la carpeta.
+# $env:KEYWARD_VERSION = 'v0.3.1' elige una version (desde la 0.3.1); $env:KEYWARD_DIR, la carpeta.
 # Va sin tildes: Windows PowerShell las lee mal en un script sin marca de codificacion.
 & {
     $ErrorActionPreference = 'Stop'
@@ -11,9 +11,8 @@
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
     $repository = 'https://github.com/JvilleDev/keyward'
-    $asset = 'Keyward-windows-x86_64.zip'
+    $asset = 'Keyward-Setup-x86_64.exe'
     $from = if ($env:KEYWARD_VERSION) { "$repository/releases/download/$env:KEYWARD_VERSION" } else { "$repository/releases/latest/download" }
-    $folder = if ($env:KEYWARD_DIR) { $env:KEYWARD_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\Keyward' }
 
     $work = Join-Path ([IO.Path]::GetTempPath()) ("keyward-" + [Guid]::NewGuid())
     New-Item $work -ItemType Directory | Out-Null
@@ -26,16 +25,11 @@
             throw 'La descarga no coincide con su suma de verificacion.'
         }
 
-        Write-Host "==> Instalando en $folder"
-        Expand-Archive "$work\$asset" "$work\app" -Force
-        New-Item $folder -ItemType Directory -Force | Out-Null
-        Copy-Item "$work\app\*" $folder -Recurse -Force
-
-        $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut(
-            (Join-Path ([Environment]::GetFolderPath('Programs')) 'Keyward.lnk'))
-        $shortcut.TargetPath = Join-Path $folder 'keyward.exe'
-        $shortcut.WorkingDirectory = $folder
-        $shortcut.Save()
+        Write-Host '==> Instalando'
+        $options = @('--install', '--quiet')
+        if ($env:KEYWARD_DIR) { $options += '--dir', "`"$env:KEYWARD_DIR`"" }
+        $setup = Start-Process "$work\$asset" -ArgumentList $options -Wait -PassThru
+        if ($setup.ExitCode -ne 0) { throw "El instalador termino con el codigo $($setup.ExitCode)." }
         Write-Host 'Keyward instalado. Abrelo desde el menu Inicio.'
     }
     finally {

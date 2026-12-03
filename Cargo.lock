@@ -2984,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "keyward"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "alacritty_terminal",
  "data-encoding",
@@ -3004,6 +3004,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-segmentation",
+ "winreg",
  "zeroize",
 ]
 

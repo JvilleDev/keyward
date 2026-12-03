@@ -33,6 +33,18 @@ pub(crate) fn titlebar_icon() -> Arc<Image> {
     .clone()
 }
 
+/// The whole logo, for the places that show it large.
+pub(crate) fn logo() -> Arc<Image> {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../assets/keyward-logo.png").to_vec(),
+        ))
+    })
+    .clone()
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn set_dock_icon() {
     use objc2::{AnyThread, MainThreadMarker};

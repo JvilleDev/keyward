@@ -27,20 +27,20 @@ GitHub compila cada versión para macOS y Windows; no necesitas Rust ni Xcode.
 curl -fsSL https://raw.githubusercontent.com/JvilleDev/keyward/main/scripts/install.sh | sh
 ```
 
-**Windows** (10 u 11, 64 bits), en PowerShell:
+**Windows** (10 1809 o posterior, 64 bits): descarga y ejecuta [**Keyward-Setup-x86_64.exe**](https://github.com/JvilleDev/keyward/releases/latest/download/Keyward-Setup-x86_64.exe). El instalador es de la propia Keyward: instala para tu usuario, sin permisos de administrador, con acceso en el menú Inicio y desinstalación desde **Aplicaciones instaladas**. O desde PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/JvilleDev/keyward/main/scripts/install.ps1 | iex
 ```
 
-Los instaladores ([macOS](scripts/install.sh), [Windows](scripts/install.ps1)) descargan la última versión, comprueban su suma SHA-256 y la dejan en `/Applications` o en `%LOCALAPPDATA%\Programs\Keyward`, con acceso en el menú Inicio.
+Los scripts ([macOS](scripts/install.sh), [Windows](scripts/install.ps1)) descargan la última versión y comprueban su suma SHA-256 antes de instalarla en `/Applications` o en `%LOCALAPPDATA%\Programs\Keyward`.
 
 <details>
 <summary><b>Descarga manual</b></summary>
 
 <br>
 
-Los archivos están en la [última versión](https://github.com/JvilleDev/keyward/releases/latest). Los builds no llevan firma de un desarrollador registrado (en macOS la firma es ad hoc), así que al bajarlos con el navegador:
+Los archivos están en la [última versión](https://github.com/JvilleDev/keyward/releases/latest): la app de macOS comprimida, el instalador de Windows y `Keyward-windows-x86_64.exe`, el programa suelto que no necesita instalarse. Los builds no llevan firma de un desarrollador registrado (en macOS la firma es ad hoc), así que al bajarlos con el navegador:
 
 - **macOS** marca la app como descargada y no la abre. Tras moverla a Aplicaciones, ejecuta `xattr -dr com.apple.quarantine /Applications/Keyward.app`, o ábrela desde **Ajustes del Sistema → Privacidad y seguridad**.
 - **Windows** puede mostrar SmartScreen: **Más información → Ejecutar de todas formas**.
@@ -170,7 +170,7 @@ cargo test
 
 Compilar requiere [Rust](https://rustup.rs) 1.89 o posterior; en macOS, además, Xcode con Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`), y en Windows, las herramientas de C++ de Visual Studio.
 
-Para instalar en macOS la copia de trabajo, ejecuta `./scripts/install-macos.sh`: compila en release, firma `Keyward.app` de forma ad hoc y reemplaza la que haya en `/Applications`. `scripts/package-macos.sh` y `scripts/package-windows.ps1` generan en `target/dist` los archivos que publica una versión.
+Para instalar en macOS la copia de trabajo, ejecuta `./scripts/install-macos.sh`: compila en release, firma `Keyward.app` de forma ad hoc y reemplaza la que haya en `/Applications`. `scripts/package-macos.sh` y `scripts/package-windows.ps1` generan en `target/dist` los archivos que publica una versión. El instalador de Windows es el mismo programa: se comporta como tal cuando su nombre lleva `Setup`, o con `--install` (`--quiet` sin ventana, `--desktop`, `--dir carpeta`); `--uninstall` lo deshace. Para ver su ventana en macOS, en una compilación de desarrollo: `KEYWARD_DEV_SETUP="$(mktemp -d)" cargo run -- --install`.
 
 Para probar la interfaz con una base separada, ejecuta `KEYWARD_DEV_DATA_DIR="$(mktemp -d)" cargo run`. Esta opción, como `KEYWARD_DEV_UPDATE_REPO`, `KEYWARD_DEV_UPDATE_DIR` y `KEYWARD_DEV_UPDATE_DEST` para ensayar actualizaciones contra otro repositorio, solo existe en compilaciones de desarrollo.
 
