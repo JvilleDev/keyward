@@ -345,7 +345,9 @@ impl Workspace {
                     .pb(px(24.))
                     .child(
                         div()
-                            .max_w(px(640.))
+                            // A fixed width, which fits the smallest window: under a
+                            // mere maximum, text is measured wider than it is drawn.
+                            .w(px(620.))
                             .flex()
                             .flex_col()
                             .gap_3()

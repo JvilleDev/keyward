@@ -1,8 +1,73 @@
-# Keyward
+<div align="center">
 
-Keyward es un proyecto local-first de gestión de hosts y conexiones SSH para macOS y Apple Silicon. La vista de inventario permite añadir, buscar, editar y eliminar hosts locales y abrir sesiones SSH en pestañas.
+<img src="assets/readme/banner.svg" alt="Keyward: tu espacio SSH local-first para macOS" width="100%">
 
-## Conexiones SSH
+[![Versión](https://img.shields.io/github/v/release/JvilleDev/keyward?label=versi%C3%B3n&color=7C9BFF)](https://github.com/JvilleDev/keyward/releases/latest)
+[![CI](https://github.com/JvilleDev/keyward/actions/workflows/ci.yml/badge.svg)](https://github.com/JvilleDev/keyward/actions/workflows/ci.yml)
+![macOS · Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-1E2532?logo=apple&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.89%2B-B7410E?logo=rust&logoColor=white)
+[![Licencia MIT](https://img.shields.io/badge/licencia-MIT-2E9E6B)](LICENSE)
+
+**Tus hosts, tus claves y tus sesiones SSH, en tu Mac.** Sin cuentas, sin nube y sin telemetría.
+
+[Instalar](#instalar) · [Funciones](#funciones) · [Actualizaciones](#actualizaciones) · [Guía](#guía) · [Desarrollo](#desarrollo)
+
+</div>
+
+![Sesión SSH con los comandos agrupados en bloques y la cabecera del host](assets/readme/terminal.jpg)
+
+## Instalar
+
+Keyward no se distribuye como binario: **cada copia se compila en el Mac donde se usa**, a partir del código de este repositorio.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JvilleDev/keyward/main/scripts/install.sh | sh
+```
+
+Descarga la última versión publicada, la compila e instala `Keyward.app` en `/Applications`. Antes puedes [leer el script](scripts/install.sh). Necesitas:
+
+| Requisito | Cómo conseguirlo |
+| --- | --- |
+| Mac con Apple Silicon | |
+| [Rust](https://rustup.rs) 1.89 o posterior | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
+| Xcode con Metal Toolchain | App Store y `xcodebuild -downloadComponent MetalToolchain` |
+
+La primera compilación tarda unos minutos y deja alrededor de 1,5 GB en `~/Library/Caches/Keyward`, que se reutilizan en las siguientes. Puedes borrar esa carpeta cuando quieras.
+
+## Funciones
+
+| | |
+| --- | --- |
+| 🗂️ **Inventario** | Hosts con grupos, búsqueda, menú contextual e icono del sistema detectado. |
+| 🔑 **Identidades** | Usuario con contraseña o clave privada, cifrados en una bóveda local y reutilizables. |
+| 🛡️ **Huellas** | Confirmas cada servidor nuevo; una clave cambiada bloquea la sesión. |
+| 🧱 **Bloques de comandos** | Cada comando con su salida, duración y código; plegar, copiar y ver solo errores. |
+| 🔢 **Líneas numeradas** | Margen absoluto o relativo, con totales y selección en la barra de la sesión. |
+| 🎨 **Temas** | Noche, Día, Nord y Gruvbox; cada host puede tener el suyo. |
+| 📈 **Monitor** | CPU, memoria, discos y red de tus servidores Linux, sin instalar nada en ellos. |
+| ♻️ **Actualizaciones** | Desde la propia app: descarga la versión nueva y la compila aquí. |
+
+![Inventario de hosts con sus grupos y el panel de detalles](assets/readme/hosts.jpg)
+
+## Actualizaciones
+
+<img src="assets/readme/actualizaciones.jpg" alt="Pantalla de actualizaciones con una versión disponible" width="100%">
+
+Una versión es una etiqueta `vX.Y.Z` de este repositorio. En **Actualizaciones** (o en el menú **Keyward → Buscar actualizaciones…**):
+
+1. Keyward consulta las etiquetas con `git ls-remote`, al abrirse y una vez al día. Se puede desactivar.
+2. Al pulsar **Compilar e instalar**, descarga esa etiqueta, comprueba que sigue apuntando al mismo commit y la compila en tu Mac con las dependencias fijadas en `Cargo.lock`.
+3. La versión nueva se completa junto a la actual y la reemplaza. Si algo falla, la que tenías sigue intacta y el registro queda en `~/Library/Caches/Keyward/update.log`.
+4. **Reiniciar Keyward** abre la nueva. Hasta entonces puedes seguir trabajando.
+
+Nada se instala sin que lo pidas. Actualizar ejecuta código publicado en este repositorio, así que confías en quien puede escribir en él; **Ver cambios** abre la versión en GitHub antes de compilarla.
+
+## Guía
+
+<details>
+<summary><b>Conexiones SSH e identidades</b></summary>
+
+<br>
 
 Cada host se conecta con una **identidad**: al crearlo o editarlo, elige una. Los hosts que usaban el agente SSH o una clave suelta aparecen sin configurar hasta que les asignes una identidad.
 
@@ -10,11 +75,18 @@ En **Identidades**, guarda un nombre, un usuario de SSH y una contraseña o una 
 
 Si ya tenías una identidad en el Llavero, edítala y vuelve a escribir su contraseña o pulsa **Importar del Llavero…** una sola vez. La importación puede mostrar un permiso de macOS. Las conexiones con la identidad guardada en Keyward leen directamente la bóveda local.
 
+Keyward consulta `~/.ssh/known_hosts` en modo de solo lectura y guarda localmente las huellas que apruebes. Comprueba una huella nueva por un canal confiable antes de aceptarla. Las claves cambiadas y los certificados de servidor no admitidos bloquean la sesión. Si una clave cambió de forma legítima, la pantalla de bloqueo permite olvidar la huella que guardó Keyward, con confirmación; las entradas de `known_hosts` se borran con `ssh-keygen -R`. En **Sesiones**, ⌘W cierra la pestaña activa. Las contraseñas, las claves privadas y las frases de paso no se guardan en SQLite.
+
+</details>
+
+<details>
+<summary><b>Terminal: temas, líneas, bloques y prompt</b></summary>
+
+<br>
+
 La terminal de Keyward emula VT y muestra la shell que ejecuta el servidor. Si el servidor configura un prompt como Starship, se verá en la terminal integrada, salvo que el host tenga el prompt unificado.
 
 Con los bloques de comandos o el prompt unificado, Keyward no pide un shell sino que ejecuta [un script](src/prompt.sh) que arranca tu shell de inicio de sesión: muestra el mensaje del día, omite la línea «Last login» y no modifica archivos del servidor (en `zsh` usa un directorio temporal que se borra solo).
-
-### Apariencia
 
 Hay cuatro temas: **Noche** (predeterminado), **Día**, **Nord** y **Gruvbox**. El tema predeterminado y el tamaño de texto se eligen en **Apariencia**, en la barra de la sesión, o con el clic derecho sobre la terminal. Cada host puede tener su propio tema, por ejemplo para distinguir producción. El tema define el fondo, el texto, el cursor, la selección y los 16 colores ANSI; los colores de la paleta de 256 o RGB que elija un programa se respetan.
 
@@ -26,34 +98,66 @@ Sobre la terminal, la **cabecera del host** muestra CPU, memoria, disco y el rit
 
 **Prompt unificado**, al editar un host, muestra `usuario@equipo:carpeta$` en `bash` y `zsh` desde la siguiente conexión (en rojo para `root`). Un tema de prompt como Powerlevel10k sigue mandando, no llega a `sudo su` ni a un `ssh` anidado, y no debe activarse en equipos sin `sh`, como Windows o routers.
 
-Keyward consulta `~/.ssh/known_hosts` en modo de solo lectura y guarda localmente las huellas que apruebes. Comprueba una huella nueva por un canal confiable antes de aceptarla. Las claves cambiadas y los certificados de servidor no admitidos bloquean la sesión. Si una clave cambió de forma legítima, la pantalla de bloqueo permite olvidar la huella que guardó Keyward, con confirmación; las entradas de `known_hosts` se borran con `ssh-keygen -R`. En **Sesiones**, ⌘W cierra la pestaña activa. Las contraseñas, las claves privadas y las frases de paso no se guardan en SQLite.
+En la terminal puedes seleccionar arrastrando, con doble clic (palabra) o triple clic (línea), y usar ⌘C, ⌘V y ⌘A.
 
-## Grupos y sistema
+</details>
+
+<details>
+<summary><b>Grupos, sistema y menú contextual</b></summary>
+
+<br>
 
 **Nuevo grupo** crea un grupo, aunque todavía no tenga hosts. Al abrirlo solo ves sus hosts y puedes renombrarlo o eliminarlo; al eliminarlo, sus hosts se conservan sin grupo. Los grupos no se anidan.
 
 Tras el primer acceso correcto (por terminal o desde el monitor), Keyward ejecuta `uname -s && cat /etc/os-release || ver` en un canal aparte para mostrar el icono y el color del sistema. Se vuelve a detectar si cambias la dirección o el puerto.
 
-## Menú contextual
-
 Con el clic derecho (o ⌃ clic) tienes las acciones de cada elemento: en **Hosts**, conectar, editar, duplicar, asignar grupo, copiar y eliminar; en los grupos y tarjetas de **Monitor**, sus propias acciones; en **Sesiones**, copiar, pegar, seleccionar todo, limpiar el historial y gestionar pestañas. Se maneja también con las flechas, Intro y Escape.
 
-En la terminal puedes seleccionar arrastrando, con doble clic (palabra) o triple clic (línea), y usar ⌘C, ⌘V y ⌘A.
+</details>
 
-## Monitor
+<details>
+<summary><b>Monitor</b></summary>
+
+<br>
 
 La pantalla **Monitor** muestra CPU, memoria, swap, discos, carga, red y tiempo encendido de todos los hosts Linux, sin instalar nada en ellos. Solo consulta mientras está abierta: mantiene una conexión por host y lee cada 10 segundos.
 
 No pide confirmaciones. Un host con una huella sin verificar necesita una primera conexión desde **Hosts**, y las claves con frase de paso no se pueden monitorizar. Si falla la red, reintenta cada 30 segundos; si se rechaza la clave del servidor o las credenciales, se detiene hasta que pulses **Reintentar**, para no provocar un bloqueo por intentos fallidos.
 
-El inventario de OpenSSH, la apertura en Warp y la administración de claves SSH siguen pendientes.
+</details>
+
+## Tus datos
+
+Los hosts se guardan en `~/Library/Application Support/Keyward/keyward.sqlite3`; la base contiene metadatos de conexión y los secretos van cifrados en la bóveda. Keyward solo se conecta a tus servidores y, para buscar y descargar actualizaciones, a GitHub y a los registros de dependencias de Rust.
+
+## Pendiente
+
+Leer el inventario de OpenSSH (`~/.ssh/config`), abrir hosts en Warp, administrar claves SSH, SFTP y túneles.
 
 ## Desarrollo
 
-Requiere Rust, Cargo y Xcode con el componente Metal Toolchain. Ejecuta `cargo run` para abrir la ventana inicial y `cargo test` para comprobar la persistencia local.
+```bash
+cargo run
+```
 
-Para instalar o actualizar la app, ejecuta `./scripts/install-macos.sh`. Compila en release, firma `Keyward.app` de forma ad hoc (solo para uso local) y reemplaza la que haya en `/Applications`.
+```bash
+cargo test
+```
 
-Los metadatos de los hosts se guardan en `~/Library/Application Support/Keyward/keyward.sqlite3`. La base almacena solo metadatos de conexión. Para probar la interfaz con una base separada, ejecuta `KEYWARD_DEV_DATA_DIR="$(mktemp -d)" cargo run`. Esta opción se aplica únicamente a compilaciones de desarrollo.
+Para instalar la copia de trabajo, ejecuta `./scripts/install-macos.sh`: compila en release, firma `Keyward.app` de forma ad hoc (solo para uso local) y reemplaza la que haya en `/Applications`.
+
+Para probar la interfaz con una base separada, ejecuta `KEYWARD_DEV_DATA_DIR="$(mktemp -d)" cargo run`. Esta opción, como `KEYWARD_DEV_UPDATE_REPO`, `KEYWARD_DEV_UPDATE_DIR` y `KEYWARD_DEV_UPDATE_DEST` para ensayar actualizaciones contra otro repositorio, solo existe en compilaciones de desarrollo.
+
+### Publicar una versión
+
+1. Sube `version` en `Cargo.toml`, ejecuta `cargo test` para actualizar `Cargo.lock` y confirma el cambio.
+2. Crea una etiqueta anotada cuyo mensaje sean las notas: `git tag -a v0.3.0`.
+3. `git push origin main v0.3.0`. GitHub crea la versión y las copias instaladas la encontrarán.
+
+La etiqueta debe coincidir con la versión de `Cargo.toml`, y `scripts/install-macos.sh` es lo que las copias anteriores ejecutan para instalarla.
 
 El plan y las decisiones pendientes se gestionan con `bd list`. Los issues viven en una base Dolt local; `.beads/issues.jsonl` es una exportación, no una copia completa de dicha base.
+
+## Licencia
+
+[MIT](LICENSE). Usa [GPUI](https://github.com/zed-industries/zed) (Apache 2.0), la fuente [Inter](https://rsms.me/inter/) (OFL) e iconos de [Simple Icons](https://simpleicons.org); los logotipos de sistemas operativos son marcas de sus dueños. Textos en [`licenses/`](licenses).

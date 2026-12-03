@@ -1,0 +1,25 @@
+name: Versión
+
+# Una etiqueta vX.Y.Z publica la versión; sus notas son el mensaje de la etiqueta.
+# No se adjunta ningún binario: cada copia de Keyward la compila.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: La etiqueta coincide con Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # checkout deja la etiqueta sin su mensaje.
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag --title "Keyward ${GITHUB_REF_NAME#v}"
