@@ -36,7 +36,7 @@ La primera compilación tarda unos minutos y deja alrededor de 1,5 GB en `~/Libr
 
 ## Funciones
 
-| | |
+| Función | Qué hace |
 | --- | --- |
 | 🗂️ **Inventario** | Hosts con grupos, búsqueda, menú contextual e icono del sistema detectado. |
 | 🔑 **Identidades** | Usuario con contraseña o clave privada, cifrados en una bóveda local y reutilizables. |
