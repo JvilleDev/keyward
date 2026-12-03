@@ -1,14 +1,15 @@
 <div align="center">
 
-<img src="assets/readme/banner.svg" alt="Keyward: tu espacio SSH local-first para macOS" width="100%">
+<img src="assets/readme/banner.svg" alt="Keyward: tu espacio SSH local-first para macOS y Windows" width="100%">
 
 [![Versión](https://img.shields.io/github/v/release/JvilleDev/keyward?label=versi%C3%B3n&color=7C9BFF)](https://github.com/JvilleDev/keyward/releases/latest)
 [![CI](https://github.com/JvilleDev/keyward/actions/workflows/ci.yml/badge.svg)](https://github.com/JvilleDev/keyward/actions/workflows/ci.yml)
 ![macOS · Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-1E2532?logo=apple&logoColor=white)
+![Windows 10 y 11](https://img.shields.io/badge/Windows-10%20y%2011-0078D4)
 ![Rust](https://img.shields.io/badge/Rust-1.89%2B-B7410E?logo=rust&logoColor=white)
 [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-2E9E6B)](LICENSE)
 
-**Tus hosts, tus claves y tus sesiones SSH, en tu Mac.** Sin cuentas, sin nube y sin telemetría.
+**Tus hosts, tus claves y tus sesiones SSH, en tu equipo.** Sin cuentas, sin nube y sin telemetría.
 
 [Instalar](#instalar) · [Funciones](#funciones) · [Actualizaciones](#actualizaciones) · [Guía](#guía) · [Desarrollo](#desarrollo)
 
@@ -18,21 +19,33 @@
 
 ## Instalar
 
-Keyward no se distribuye como binario: **cada copia se compila en el Mac donde se usa**, a partir del código de este repositorio.
+GitHub compila cada versión para macOS y Windows; no necesitas Rust ni Xcode.
+
+**macOS** (Apple Silicon), en la Terminal:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/JvilleDev/keyward/main/scripts/install.sh | sh
 ```
 
-Descarga la última versión publicada, la compila e instala `Keyward.app` en `/Applications`. Antes puedes [leer el script](scripts/install.sh). Necesitas:
+**Windows** (10 u 11, 64 bits), en PowerShell:
 
-| Requisito | Cómo conseguirlo |
-| --- | --- |
-| Mac con Apple Silicon | |
-| [Rust](https://rustup.rs) 1.89 o posterior | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
-| Xcode con Metal Toolchain | App Store y `xcodebuild -downloadComponent MetalToolchain` |
+```powershell
+irm https://raw.githubusercontent.com/JvilleDev/keyward/main/scripts/install.ps1 | iex
+```
 
-La primera compilación tarda unos minutos y deja alrededor de 1,5 GB en `~/Library/Caches/Keyward`, que se reutilizan en las siguientes. Puedes borrar esa carpeta cuando quieras.
+Los instaladores ([macOS](scripts/install.sh), [Windows](scripts/install.ps1)) descargan la última versión, comprueban su suma SHA-256 y la dejan en `/Applications` o en `%LOCALAPPDATA%\Programs\Keyward`, con acceso en el menú Inicio.
+
+<details>
+<summary><b>Descarga manual</b></summary>
+
+<br>
+
+Los archivos están en la [última versión](https://github.com/JvilleDev/keyward/releases/latest). Los builds no llevan firma de un desarrollador registrado (en macOS la firma es ad hoc), así que al bajarlos con el navegador:
+
+- **macOS** marca la app como descargada y no la abre. Tras moverla a Aplicaciones, ejecuta `xattr -dr com.apple.quarantine /Applications/Keyward.app`, o ábrela desde **Ajustes del Sistema → Privacidad y seguridad**.
+- **Windows** puede mostrar SmartScreen: **Más información → Ejecutar de todas formas**.
+
+</details>
 
 ## Funciones
 
@@ -45,7 +58,7 @@ La primera compilación tarda unos minutos y deja alrededor de 1,5 GB en `~/Libr
 | 🔢 **Líneas numeradas** | Margen absoluto o relativo, con totales y selección en la barra de la sesión. |
 | 🎨 **Temas** | Noche, Día, Nord y Gruvbox; cada host puede tener el suyo. |
 | 📈 **Monitor** | CPU, memoria, discos y red de tus servidores Linux, sin instalar nada en ellos. |
-| ♻️ **Actualizaciones** | Desde la propia app: descarga la versión nueva y la compila aquí. |
+| ♻️ **Actualizaciones** | Desde la propia app: descarga la versión nueva, la comprueba y se reemplaza. |
 
 ![Inventario de hosts con sus grupos y el panel de detalles](assets/readme/hosts.jpg)
 
@@ -53,16 +66,27 @@ La primera compilación tarda unos minutos y deja alrededor de 1,5 GB en `~/Libr
 
 <img src="assets/readme/actualizaciones.jpg" alt="Pantalla de actualizaciones con una versión disponible" width="100%">
 
-Una versión es una etiqueta `vX.Y.Z` de este repositorio. En **Actualizaciones** (o en el menú **Keyward → Buscar actualizaciones…**):
+En **Actualizaciones** (en macOS, también en el menú **Keyward → Buscar actualizaciones…**):
 
-1. Keyward consulta las etiquetas con `git ls-remote`, al abrirse y una vez al día. Se puede desactivar.
-2. Al pulsar **Compilar e instalar**, descarga esa etiqueta, comprueba que sigue apuntando al mismo commit y la compila en tu Mac con las dependencias fijadas en `Cargo.lock`.
-3. La versión nueva se completa junto a la actual y la reemplaza. Si algo falla, la que tenías sigue intacta y el registro queda en `~/Library/Caches/Keyward/update.log`.
+1. Keyward consulta cuál es la última versión de este repositorio, al abrirse y una vez al día. Se puede desactivar.
+2. Al pulsar **Descargar e instalar**, baja el build de tu sistema, comprueba su suma SHA-256 (y la firma en macOS) y que arranca con la versión anunciada.
+3. La versión nueva se completa junto a la actual y la reemplaza. Si algo falla antes, la que tenías sigue intacta.
 4. **Reiniciar Keyward** abre la nueva. Hasta entonces puedes seguir trabajando.
 
-Nada se instala sin que lo pidas. Actualizar ejecuta código publicado en este repositorio, así que confías en quien puede escribir en él; **Ver cambios** abre la versión en GitHub antes de compilarla.
+Nada se instala sin que lo pidas. La suma se publica junto al build: detecta descargas dañadas o alteradas por el camino, pero confías en quien puede publicar en este repositorio. **Ver cambios** abre la versión en GitHub antes de instalarla.
+
+Las copias 0.2 se actualizan a la 0.3 compilándola, como hacían; a partir de ahí descargan.
 
 ## Guía
+
+La guía usa los atajos de macOS. En Windows:
+
+| macOS | Windows |
+| --- | --- |
+| ⌘N, ⌘K, ⌘S, ⌘W | Ctrl+Shift con la misma letra |
+| ⌘C, ⌘V, ⌘A en la terminal | Ctrl+Shift con la misma letra (Ctrl solo va al servidor) |
+| ⌘C, ⌘V, ⌘A en un campo de texto | Ctrl con la misma letra |
+| ⌘↑, ⌘↓ entre comandos | Ctrl+Shift+↑, Ctrl+Shift+↓ |
 
 <details>
 <summary><b>Conexiones SSH e identidades</b></summary>
@@ -128,7 +152,7 @@ No pide confirmaciones. Un host con una huella sin verificar necesita una primer
 
 ## Tus datos
 
-Los hosts se guardan en `~/Library/Application Support/Keyward/keyward.sqlite3`; la base contiene metadatos de conexión y los secretos van cifrados en la bóveda. Keyward solo se conecta a tus servidores y, para buscar y descargar actualizaciones, a GitHub y a los registros de dependencias de Rust.
+Los hosts se guardan en `keyward.sqlite3`, dentro de `~/Library/Application Support/Keyward` en macOS y `%APPDATA%\Keyward` en Windows; la base contiene metadatos de conexión y los secretos van cifrados en la bóveda. En macOS la bóveda se protege con permisos privados de tu cuenta; en Windows hereda los de tu perfil de usuario. Keyward solo se conecta a tus servidores y, para las actualizaciones, a GitHub.
 
 ## Pendiente
 
@@ -144,7 +168,9 @@ cargo run
 cargo test
 ```
 
-Para instalar la copia de trabajo, ejecuta `./scripts/install-macos.sh`: compila en release, firma `Keyward.app` de forma ad hoc (solo para uso local) y reemplaza la que haya en `/Applications`.
+Compilar requiere [Rust](https://rustup.rs) 1.89 o posterior; en macOS, además, Xcode con Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`), y en Windows, las herramientas de C++ de Visual Studio.
+
+Para instalar en macOS la copia de trabajo, ejecuta `./scripts/install-macos.sh`: compila en release, firma `Keyward.app` de forma ad hoc y reemplaza la que haya en `/Applications`. `scripts/package-macos.sh` y `scripts/package-windows.ps1` generan en `target/dist` los archivos que publica una versión.
 
 Para probar la interfaz con una base separada, ejecuta `KEYWARD_DEV_DATA_DIR="$(mktemp -d)" cargo run`. Esta opción, como `KEYWARD_DEV_UPDATE_REPO`, `KEYWARD_DEV_UPDATE_DIR` y `KEYWARD_DEV_UPDATE_DEST` para ensayar actualizaciones contra otro repositorio, solo existe en compilaciones de desarrollo.
 
@@ -152,9 +178,9 @@ Para probar la interfaz con una base separada, ejecuta `KEYWARD_DEV_DATA_DIR="$(
 
 1. Sube `version` en `Cargo.toml`, ejecuta `cargo test` para actualizar `Cargo.lock` y confirma el cambio.
 2. Crea una etiqueta anotada cuyo mensaje sean las notas: `git tag -a v0.3.0`.
-3. `git push origin main v0.3.0`. GitHub crea la versión y las copias instaladas la encontrarán.
+3. `git push origin main v0.3.0`. [GitHub Actions](.github/workflows/release.yml) prueba y compila en macOS y Windows y publica la versión con sus archivos; las copias instaladas la encontrarán.
 
-La etiqueta debe coincidir con la versión de `Cargo.toml`, y `scripts/install-macos.sh` es lo que las copias anteriores ejecutan para instalarla.
+La etiqueta debe coincidir con la versión de `Cargo.toml`. Los nombres de los archivos publicados no deben cambiar, y `scripts/install-macos.sh` es lo que ejecutan las copias 0.2 para actualizarse.
 
 El plan y las decisiones pendientes se gestionan con `bd list`. Los issues viven en una base Dolt local; `.beads/issues.jsonl` es una exportación, no una copia completa de dicha base.
 

@@ -1,11 +1,11 @@
 [package]
 name = "keyward"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
-description = "A local-first SSH workspace for macOS"
+description = "A local-first SSH workspace for macOS and Windows"
 license = "MIT"
-# Where releases are looked up and built from.
+# Where releases are looked up and downloaded from.
 repository = "https://github.com/JvilleDev/keyward"
 publish = false
 
