@@ -25,6 +25,8 @@ mod text_field;
 mod theme;
 mod toast;
 mod ui;
+mod update;
+mod update_ui;
 mod vault;
 mod widgets;
 mod window_chrome;

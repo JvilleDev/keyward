@@ -212,6 +212,12 @@ impl Render for Workspace {
                 let monitor = self.render_monitor(&motion, window, cx).rise(shown);
                 (chrome, layout.child(monitor))
             }
+            View::Updates => {
+                let chrome = WindowChrome::render(None, &motion, window, cx);
+                let shown = motion.enter("view-updates", window, cx);
+                let updates = self.render_updates(&motion, window, cx).rise(shown);
+                (chrome, layout.child(updates))
+            }
             View::Hosts | View::Identities => {
                 let chrome = WindowChrome::render(None, &motion, window, cx);
                 let hosts_view = self.view == View::Hosts;
@@ -299,7 +305,7 @@ impl Workspace {
                 View::Hosts => Some(self.hosts.len()),
                 View::Sessions => Some(self.ssh.len()),
                 View::Identities => Some(self.identities.len()),
-                View::Monitor => None,
+                View::Monitor | View::Updates => None,
             };
             let attention = view == View::Sessions && self.ssh.needs_attention();
             nav = nav.child(
@@ -366,6 +372,26 @@ impl Workspace {
             );
         }
 
+        let current = self.view == View::Updates;
+        let updates = sidebar_item(
+            "nav-updates",
+            icons::IMPORT,
+            "Actualizaciones",
+            current,
+            30.,
+            motion,
+            window,
+            cx,
+        )
+        .flex_shrink_0()
+        .mt_1()
+        .when(current, |item| item.font_weight(FontWeight::SEMIBOLD))
+        .when(self.updates.pending(), |item| item.child(dot(Tone::Info)))
+        .on_click(cx.listener(|this, _, window, cx| this.show_view(View::Updates, window, cx)))
+        .on_action(cx.listener(|this, _: &ActivateControl, window, cx| {
+            this.show_view(View::Updates, window, cx)
+        }));
+
         div()
             .w(px(SIDEBAR_WIDTH))
             .flex_shrink_0()
@@ -426,6 +452,7 @@ impl Workspace {
                     .child(badge("Pronto", Tone::Neutral, None))
                     .tooltip(tip("Leer ~/.ssh/config aún no está disponible", None)),
             )
+            .child(updates)
     }
 
     /// Switches screens from the sidebar; "Hosts" also leaves the open group.

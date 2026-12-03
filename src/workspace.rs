@@ -20,6 +20,7 @@ use crate::{
     },
     text_field::{TextChanged, TextField},
     toast::Toast,
+    update_ui::{AUTOMATIC_SETTING, Updates},
     vault::Vault,
     window_chrome::WindowChrome,
 };
@@ -33,6 +34,7 @@ actions!(
         Dismiss,
         NextField,
         PreviousField,
+        CheckUpdates,
         Quit
     ]
 );
@@ -43,6 +45,7 @@ pub(crate) enum View {
     Monitor,
     Sessions,
     Identities,
+    Updates,
 }
 
 /// The field a form error is about, so it shows next to it.
@@ -133,6 +136,7 @@ pub(crate) struct Workspace {
     pub(crate) ssh: Sessions,
     /// How terminals look unless their host has its own theme.
     pub(crate) appearance: Appearance,
+    pub(crate) updates: Updates,
 }
 
 pub(crate) enum Change {
@@ -180,8 +184,16 @@ impl Workspace {
             header: Header::stored(setting(HEADER_SETTING).as_deref()),
             grouping: Grouping::stored(setting(GROUPING_SETTING).as_deref()),
         };
-        Self {
+        let updates = Updates::new(setting(AUTOMATIC_SETTING).as_deref());
+        // A build must not outlive the app that would report on it.
+        cx.on_app_quit(|this, _| {
+            this.updates.stop();
+            async {}
+        })
+        .detach();
+        let mut workspace = Self {
             appearance,
+            updates,
             vault: store.vault(),
             store: Arc::new(Mutex::new(store)),
             hosts,
@@ -209,7 +221,9 @@ impl Workspace {
             confirm_delete: false,
             saving: false,
             ssh: Sessions::new(trust),
-        }
+        };
+        workspace.watch_updates(cx);
+        workspace
     }
 
     pub(crate) fn bind_keys(cx: &mut App) {
@@ -252,10 +266,27 @@ impl Workspace {
                 });
             }
         });
+        cx.on_action(|_: &CheckUpdates, cx| {
+            if let Some(window) = cx
+                .active_window()
+                .and_then(|handle| handle.downcast::<Self>())
+            {
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |workspace, _, cx| {
+                        workspace.switch_view(View::Updates, cx);
+                        workspace.check_updates(true, cx);
+                    });
+                });
+            }
+        });
         cx.set_menus(vec![
             Menu {
                 name: "Keyward".into(),
-                items: vec![MenuItem::action("Salir de Keyward", Quit)],
+                items: vec![
+                    MenuItem::action("Buscar actualizaciones…", CheckUpdates),
+                    MenuItem::separator(),
+                    MenuItem::action("Salir de Keyward", Quit),
+                ],
             },
             Menu {
                 name: "Hosts".into(),

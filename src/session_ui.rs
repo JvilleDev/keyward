@@ -147,6 +147,14 @@ impl Sessions {
     }
 
     /// Whether some tab waits for an answer.
+    /// Sessions with a live shell, which quitting would end.
+    pub(crate) fn open_shells(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|tab| matches!(tab.status, SessionStatus::Connected))
+            .count()
+    }
+
     pub(crate) fn needs_attention(&self) -> bool {
         self.tabs.iter().any(|tab| tab.status.waiting())
     }

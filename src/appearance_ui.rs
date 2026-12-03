@@ -124,7 +124,12 @@ impl Workspace {
         self.save_setting(GROUPING_SETTING, grouping.id().to_owned(), cx);
     }
 
-    fn save_setting(&mut self, name: &'static str, value: String, cx: &mut Context<Self>) {
+    pub(crate) fn save_setting(
+        &mut self,
+        name: &'static str,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
         let store = self.store.clone();
         let task = cx.background_executor().spawn(async move {
             let store = store
@@ -137,7 +142,7 @@ impl Workspace {
         cx.spawn(async move |workspace, cx| {
             if let Err(error) = task.await {
                 let _ = workspace.update(cx, |this, cx| {
-                    this.report("No se pudo guardar la apariencia", error, None, cx)
+                    this.report("No se pudo guardar la preferencia", error, None, cx)
                 });
             }
         })
