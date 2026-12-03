@@ -160,7 +160,7 @@ impl Workspace {
         save = if configuring {
             save.icon(icons::TERMINAL)
         } else {
-            save.shortcut("⌘S")
+            save.shortcut(keys("⌘S", "Ctrl+Shift+S"))
         };
         let footer = self.form_footer(
             div()

@@ -15,7 +15,16 @@ use crate::{
     workspace::Workspace,
 };
 
-pub(crate) const MONO: &str = "Menlo";
+pub(crate) const MONO: &str = if cfg!(windows) { "Consolas" } else { "Menlo" };
+
+/// A keystroke or its label, which differ between macOS and the rest.
+pub(crate) const fn keys(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+}
 
 pub(crate) fn text(value: impl Into<SharedString>) -> Div {
     div().child(value.into())

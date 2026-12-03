@@ -22,6 +22,7 @@ use crate::{
     toast::Toast,
     update_ui::{AUTOMATIC_SETTING, Updates},
     vault::Vault,
+    widgets::keys,
     window_chrome::WindowChrome,
 };
 
@@ -233,13 +234,14 @@ impl Workspace {
         crate::context_menu::bind_keys(cx);
         WindowChrome::bind_keys(cx);
         cx.bind_keys([
-            KeyBinding::new("cmd-n", NewHost, None),
-            KeyBinding::new("cmd-k", FindHosts, None),
-            KeyBinding::new("cmd-s", SaveHost, None),
+            // Global, so away from the Ctrl combinations a terminal needs.
+            KeyBinding::new(keys("cmd-n", "ctrl-shift-n"), NewHost, None),
+            KeyBinding::new(keys("cmd-k", "ctrl-shift-k"), FindHosts, None),
+            KeyBinding::new(keys("cmd-s", "ctrl-shift-s"), SaveHost, None),
             KeyBinding::new("escape", Dismiss, None),
             KeyBinding::new("tab", NextField, None),
             KeyBinding::new("shift-tab", PreviousField, None),
-            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new(keys("cmd-q", "ctrl-shift-q"), Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &NewHost, cx| {

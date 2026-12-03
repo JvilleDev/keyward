@@ -295,7 +295,7 @@ impl Workspace {
                     empty(
                         icons::KEY,
                         "Sin identidades",
-                        "Una identidad guarda un usuario de SSH y su contraseña o clave privada, cifradas en este Mac. Asígnala a tantos hosts como quieras.",
+                        "Una identidad guarda un usuario de SSH y su contraseña o clave privada, cifradas en este equipo. Asígnala a tantos hosts como quieras.",
                         action,
                     )
                     .rise(shown),
@@ -325,7 +325,7 @@ impl Workspace {
         main.child(page_header(
             "Identidades",
             Some(self.identities.len()),
-            Some("Usuarios de SSH con su contraseña o clave, cifradas en este Mac."),
+            Some("Usuarios de SSH con su contraseña o clave, cifradas en este equipo."),
             None,
             action,
         ))
@@ -800,13 +800,13 @@ impl Workspace {
                     .gap_2()
                     .child(glyph(icons::LOCK, 14., INK3))
                     .child(
-                        paragraph(
-                            "Keyward cifra la credencial en su bóveda local. No sale de este Mac.",
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(12.)),
-                    ),
+                    paragraph(
+                        "Keyward cifra la credencial en su bóveda local. No sale de este equipo.",
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.)),
+                ),
             );
         }
 
@@ -833,7 +833,7 @@ impl Workspace {
                     )
                     .child(
                         button("save-identity", save, Kind::Primary)
-                            .shortcut("⌘S")
+                            .shortcut(keys("⌘S", "Ctrl+Shift+S"))
                             .working(self.saving)
                             .run(motion, window, cx, |this, _, cx| this.save_identity(cx)),
                     ),

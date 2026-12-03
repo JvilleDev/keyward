@@ -1,0 +1,8 @@
+# Los scripts que se envían a los servidores no pueden llevar finales de línea de Windows.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.ttf binary
+*.png binary
+*.jpg binary
+*.icns binary
+*.ico binary

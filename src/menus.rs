@@ -163,7 +163,7 @@ impl Workspace {
         let idle = !self.saving;
         let entries = vec![
             Entry::action("Nuevo host", Action::NewHost)
-                .shortcut("⌘N")
+                .shortcut(crate::widgets::keys("⌘N", "Ctrl+Shift+N"))
                 .enabled(idle),
             Entry::action("Nuevo grupo", Action::NewGroup).enabled(idle),
         ];

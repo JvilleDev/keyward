@@ -1,13 +1,13 @@
 use gpui::{
-    App, Div, FontWeight, KeyBinding, Menu, MenuItem, MouseButton, Pixels, Window, actions, div,
-    img, prelude::*, px, rgb, svg,
+    App, Div, FontWeight, KeyBinding, Menu, MenuItem, MouseButton, Pixels, Window,
+    WindowControlArea, actions, div, img, prelude::*, px, rgb, svg,
 };
 
 use crate::{
     branding, icons,
     motion::{Activate, MotionFrame, Palette},
     theme::{CHROME, INK2, LINE},
-    widgets::tip,
+    widgets::{keys, tip},
     workspace::Workspace,
 };
 
@@ -34,6 +34,15 @@ impl Control {
             Self::Minimize => icons::WINDOW_MINIMIZE,
             Self::Zoom => icons::WINDOW_ZOOM,
             Self::Close => icons::WINDOW_CLOSE,
+        }
+    }
+
+    /// Windows handles clicks on its own title bar controls once told where they are.
+    fn area(self) -> WindowControlArea {
+        match self {
+            Self::Minimize => WindowControlArea::Min,
+            Self::Zoom => WindowControlArea::Max,
+            Self::Close => WindowControlArea::Close,
         }
     }
 
@@ -105,8 +114,8 @@ impl WindowChrome {
 
     pub(crate) fn bind_keys(cx: &mut App) {
         cx.bind_keys([
-            KeyBinding::new("cmd-w", CloseTabOrWindow, None),
-            KeyBinding::new("cmd-m", Minimize, None),
+            KeyBinding::new(keys("cmd-w", "ctrl-shift-w"), CloseTabOrWindow, None),
+            KeyBinding::new(keys("cmd-m", "ctrl-shift-m"), Minimize, None),
         ]);
         cx.on_action(|_: &CloseTabOrWindow, cx| close_tab_or_window(cx));
         cx.on_action(|_: &Close, cx| perform_active(Control::Close, cx));
@@ -128,6 +137,11 @@ impl WindowChrome {
 }
 
 fn drag_region(region: Div) -> Div {
+    let region = if cfg!(windows) {
+        region.window_control_area(WindowControlArea::Drag)
+    } else {
+        region
+    };
     region.on_mouse_down(MouseButton::Left, |event, window, _| {
         if event.click_count == 2 {
             window.titlebar_double_click();
@@ -195,13 +209,16 @@ fn window_button(
                 .size(px(15.))
                 .text_color(rgb(INK2)),
         )
+        .when(cfg!(windows), |button| {
+            button.window_control_area(control.area())
+        })
         .on_activate(move |_, window, _| control.perform(window))
         .tooltip(tip(
             control.label(),
             match control {
-                Control::Minimize => Some("⌘M"),
+                Control::Minimize => Some(keys("⌘M", "Ctrl+Shift+M")),
                 Control::Zoom => None,
-                Control::Close => Some("⌘W"),
+                Control::Close => Some(keys("⌘W", "Ctrl+Shift+W")),
             },
         ))
 }

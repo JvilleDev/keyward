@@ -1,9 +1,9 @@
 #!/bin/sh
-# Descarga la última versión publicada de Keyward, la compila en este Mac y la instala.
+# Descarga la última versión publicada de Keyward y la instala en /Applications.
 #
 #   curl -fsSL https://raw.githubusercontent.com/JvilleDev/keyward/main/scripts/install.sh | sh
 #
-# KEYWARD_VERSION=v0.2.0 elige una versión; KEYWARD_APP_DEST, el destino.
+# KEYWARD_VERSION=v0.3.0 elige una versión; KEYWARD_APP_DEST, el destino.
 set -eu
 
 fail() {
@@ -14,35 +14,43 @@ fail() {
 # Todo va en una función para que una descarga a medias no ejecute nada.
 main() {
     repository=${KEYWARD_REPO:-https://github.com/JvilleDev/keyward}
-    # La misma carpeta que usa la app, así su primera actualización no empieza de cero.
-    source="$HOME/Library/Caches/Keyward/source"
-    PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-    export PATH
+    dest=${KEYWARD_APP_DEST:-/Applications/Keyward.app}
 
-    [ "$(uname -s)" = Darwin ] || fail "solo funciona en macOS."
-    xcode-select --print-path >/dev/null 2>&1 ||
-        fail "faltan las herramientas de Xcode. Ejecuta: xcode-select --install"
-    command -v cargo >/dev/null 2>&1 ||
-        fail "no se encontró Rust. Instálalo desde https://rustup.rs"
-    xcrun --sdk macosx metal --version >/dev/null 2>&1 ||
-        fail "falta el compilador de Metal. Instala Xcode y ejecuta: xcodebuild -downloadComponent MetalToolchain"
+    [ "$(uname -s)" = Darwin ] || fail "este instalador es para macOS. En Windows usa scripts/install.ps1."
+    [ "$(uname -m)" = arm64 ] || fail "las versiones publicadas son para Apple Silicon. Compila con scripts/install-macos.sh."
+    case $dest in
+        *.app) ;;
+        *) fail "el destino debe terminar en .app: $dest" ;;
+    esac
 
-    tag=${KEYWARD_VERSION:-$(
-        git ls-remote --tags --refs -- "$repository" |
-            sed -n 's#.*refs/tags/\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$#\1#p' |
-            sort -t. -k1.2,1n -k2,2n -k3,3n |
-            tail -n 1
-    )}
-    [ -n "$tag" ] || fail "no se encontró ninguna versión publicada en $repository"
+    asset=Keyward-macos-arm64.zip
+    if [ -n "${KEYWARD_VERSION:-}" ]; then
+        from="$repository/releases/download/$KEYWARD_VERSION"
+    else
+        from="$repository/releases/latest/download"
+    fi
 
-    echo "==> Descargando Keyward $tag en $source"
-    mkdir -p "$source"
-    [ -d "$source/.git" ] || git -C "$source" init --quiet
-    git -C "$source" fetch --depth 1 --no-tags --force -- "$repository" "refs/tags/$tag"
-    git -C "$source" checkout --quiet --force --detach FETCH_HEAD
-    git -C "$source" clean --quiet --force -d
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
 
-    /bin/sh "$source/scripts/install-macos.sh"
+    echo "==> Descargando Keyward"
+    curl -fL --progress-bar -o "$work/$asset" "$from/$asset" ||
+        fail "no se pudo descargar $from/$asset"
+    curl -fsSL -o "$work/$asset.sha256" "$from/$asset.sha256" ||
+        fail "no se pudo descargar la suma de verificación"
+    (cd "$work" && shasum -a 256 -c "$asset.sha256" >/dev/null) ||
+        fail "la descarga no coincide con su suma de verificación"
+
+    echo "==> Instalando en $dest"
+    ditto -x -k "$work/$asset" "$work/app"
+    codesign --verify --deep --strict "$work/app/Keyward.app" || fail "la app descargada está dañada"
+    staged="${dest%.app}.nueva.app"
+    rm -rf "$staged"
+    ditto "$work/app/Keyward.app" "$staged"
+    rm -rf "$dest"
+    mv "$staged" "$dest"
+
+    echo "Keyward instalado en $dest. Si estaba abierta, ciérrala y vuelve a abrirla."
 }
 
 main "$@"

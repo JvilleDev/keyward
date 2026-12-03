@@ -10,6 +10,7 @@ use crate::{
     line_count::{HISTORY, LineCounter, Position, wraps},
     ssh::{Command, INITIAL_COLS, INITIAL_ROWS},
     terminal_theme::{Appearance, Grouping, Numbers, Theme},
+    widgets::{MONO, keys},
 };
 use alacritty_terminal::{
     Term,
@@ -89,14 +90,15 @@ actions!(
 pub(crate) fn bind_keys(cx: &mut App) {
     let context = Some("KeywardTerminal");
     cx.bind_keys([
-        KeyBinding::new("cmd-c", Copy, context),
-        KeyBinding::new("cmd-a", SelectAll, context),
-        KeyBinding::new("cmd-v", Paste, context),
+        // Without a ⌘ key, plain Ctrl belongs to the remote program.
+        KeyBinding::new(keys("cmd-c", "ctrl-shift-c"), Copy, context),
+        KeyBinding::new(keys("cmd-a", "ctrl-shift-a"), SelectAll, context),
+        KeyBinding::new(keys("cmd-v", "ctrl-shift-v"), Paste, context),
         KeyBinding::new("tab", Tab, context),
         KeyBinding::new("shift-tab", ReverseTab, context),
         KeyBinding::new("escape", Escape, context),
-        KeyBinding::new("cmd-up", PreviousCommand, context),
-        KeyBinding::new("cmd-down", NextCommand, context),
+        KeyBinding::new(keys("cmd-up", "ctrl-shift-up"), PreviousCommand, context),
+        KeyBinding::new(keys("cmd-down", "ctrl-shift-down"), NextCommand, context),
     ]);
 }
 
@@ -566,7 +568,8 @@ impl Terminal {
             "f2" => Some("\x1bOQ".to_owned()),
             "f3" => Some("\x1bOR".to_owned()),
             "f4" => Some("\x1bOS".to_owned()),
-            _ if key.modifiers.control => {
+            // On Windows, AltGr arrives as Ctrl+Alt and types a character.
+            _ if key.modifiers.control && !(cfg!(windows) && key.modifiers.alt) => {
                 let byte = key.key.as_bytes();
                 if byte.len() == 1 && (b'@'..=b'_').contains(&byte[0].to_ascii_uppercase()) {
                     Some(((byte[0].to_ascii_uppercase() & 0x1f) as char).to_string())
@@ -669,7 +672,7 @@ impl Render for Terminal {
             .overflow_hidden()
             .bg(rgb(appearance.theme.background))
             .text_color(rgb(appearance.theme.foreground))
-            .font_family("Menlo")
+            .font_family(MONO)
             .text_size(px(f32::from(appearance.font_size)))
             .line_height(px(line_height))
             .key_context("KeywardTerminal")

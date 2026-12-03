@@ -2989,6 +2989,7 @@ dependencies = [
  "alacritty_terminal",
  "data-encoding",
  "dirs 6.0.0",
+ "embed-resource",
  "gpui",
  "hmac 0.12.1",
  "objc2",

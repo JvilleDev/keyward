@@ -1,7 +1,8 @@
+//! Secrets encrypted at rest. On Unix the vault is private by its permissions; on
+//! Windows it inherits those of the user's own `AppData`.
 use std::{
-    fs::{self, DirBuilder, File},
+    fs::{self, DirBuilder, File, Metadata},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -80,7 +81,10 @@ impl Vault {
     }
 
     fn ensure_private_directory(&self) -> io::Result<()> {
-        match DirBuilder::new().mode(0o700).create(&self.0) {
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&self.0) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 self.check_private_directory()
@@ -91,7 +95,7 @@ impl Vault {
 
     fn check_private_directory(&self) -> io::Result<()> {
         let metadata = fs::symlink_metadata(&self.0)?;
-        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        if !metadata.is_dir() || !private(&metadata) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "El directorio de la bóveda debe ser privado.",
@@ -146,13 +150,26 @@ impl Vault {
         }
         file.as_file().sync_all()?;
         file.persist_noclobber(path).map_err(|error| error.error)?;
-        File::open(&self.0)?.sync_all()
+        // Only Unix lets a directory be opened and flushed.
+        #[cfg(unix)]
+        File::open(&self.0)?.sync_all()?;
+        Ok(())
     }
+}
+
+#[cfg(unix)]
+fn private(metadata: &Metadata) -> bool {
+    std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 == 0
+}
+
+#[cfg(not(unix))]
+fn private(_: &Metadata) -> bool {
+    true
 }
 
 fn open_private_file(path: &Path) -> io::Result<File> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+    if !metadata.is_file() || !private(&metadata) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "El archivo de la bóveda debe ser privado.",
@@ -184,15 +201,14 @@ mod tests {
 
         let reopened = Vault::new(directory.path());
         assert_eq!(reopened.load(account).unwrap().as_str(), secret);
-        assert_eq!(
-            fs::metadata(&vault.0).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
         let key = vault.0.join("key");
-        assert_eq!(
-            fs::metadata(&key).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&vault.0), 0o700);
+            assert_eq!(mode(&key), 0o600);
+        }
         let ciphertext = fs::read(vault.password_path(account).unwrap()).unwrap();
         assert!(
             !ciphertext

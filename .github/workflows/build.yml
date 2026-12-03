@@ -1,0 +1,45 @@
+name: Compilar
+
+# Prueba y empaqueta en cada sistema. Lo usan CI y la publicación de versiones.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-15
+            package: sh scripts/package-macos.sh
+          - name: Windows
+            os: windows-2025
+            package: pwsh scripts/package-windows.ps1
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - if: runner.os == 'macOS'
+        run: for script in scripts/*.sh; do sh -n "$script"; done
+      - name: Empaquetar
+        run: ${{ matrix.package }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Keyward-${{ matrix.name }}
+          path: target/dist/*
+          if-no-files-found: error

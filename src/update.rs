@@ -1,27 +1,36 @@
-//! Updates from the source repository: a release is a `vX.Y.Z` tag, and every copy
-//! of Keyward fetches it, compiles it on this Mac and replaces itself.
+//! Updates from the repository's releases: every copy of Keyward downloads the build
+//! published for its system, checks it and replaces itself.
 use std::{
     ffi::OsString,
-    fs::File,
-    io::{BufRead, BufReader, Write},
-    os::unix::process::CommandExt,
+    fs::{self, File},
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    process::{Command, Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
+
+use ring::digest;
 
 pub(crate) const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
-const SCRIPT: &str = "scripts/install-macos.sh";
-/// How the build script announces what it is doing.
-const STEP_MARK: &str = "==> ";
+/// What each release publishes for this system, next to its `.sha256`.
+const ASSET: &str = if cfg!(windows) {
+    "Keyward-windows-x86_64.zip"
+} else if cfg!(target_arch = "aarch64") {
+    "Keyward-macos-arm64.zip"
+} else {
+    "Keyward-macos-x86_64.zip"
+};
+const CANCELLED: &str = "Actualización cancelada.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Release {
     pub(crate) version: [u64; 3],
     pub(crate) tag: String,
-    /// The commit the tag pointed to when it was found; nothing else gets built.
-    pub(crate) commit: String,
 }
 
 impl Release {
@@ -44,37 +53,6 @@ fn version(text: &str) -> Option<[u64; 3]> {
     });
     let found = [parts.next()??, parts.next()??, parts.next()??];
     parts.next().is_none().then_some(found)
-}
-
-/// The highest release in the output of `git ls-remote --tags`.
-fn latest(listing: &str) -> Option<Release> {
-    let mut best: Option<Release> = None;
-    for line in listing.lines() {
-        let Some((commit, name)) = line.split_once('\t') else {
-            continue;
-        };
-        let Some(name) = name.strip_prefix("refs/tags/") else {
-            continue;
-        };
-        // An annotated tag is listed twice; the `^{}` line carries its commit.
-        let (tag, peeled) = match name.strip_suffix("^{}") {
-            Some(tag) => (tag, true),
-            None => (name, false),
-        };
-        let Some(number) = tag.strip_prefix('v').and_then(version) else {
-            continue;
-        };
-        let newer = best.as_ref().is_none_or(|best| number > best.version);
-        let same = best.as_ref().is_some_and(|best| best.tag == tag);
-        if newer || same && peeled {
-            best = Some(Release {
-                version: number,
-                tag: tag.to_owned(),
-                commit: commit.to_owned(),
-            });
-        }
-    }
-    best
 }
 
 /// A development build can be pointed at a repository of its own.
@@ -108,101 +86,121 @@ fn bundle_of(executable: &Path) -> Option<PathBuf> {
     (macos.ends_with("Contents/MacOS") && bundle.extension()? == "app").then(|| bundle.to_owned())
 }
 
-/// The app an update replaces: this one, or the usual place for a loose binary.
-/// `None` for a development build that was not told what to replace.
+/// What an update replaces: this bundle on macOS (or the usual place for a loose
+/// binary), this executable elsewhere. `None` for a development build that was not
+/// told what to replace.
 pub(crate) fn destination() -> Option<PathBuf> {
     if cfg!(debug_assertions) {
         return dev_override("KEYWARD_DEV_UPDATE_DEST").map(PathBuf::from);
     }
-    Some(
-        std::env::current_exe()
-            .ok()
-            .and_then(|path| bundle_of(&path))
-            .unwrap_or_else(|| "/Applications/Keyward.app".into()),
-    )
+    let executable = std::env::current_exe().ok();
+    if cfg!(target_os = "macos") {
+        Some(
+            executable
+                .and_then(|path| bundle_of(&path))
+                .unwrap_or_else(|| "/Applications/Keyward.app".into()),
+        )
+    } else {
+        executable
+    }
 }
 
-/// Where the source is checked out and compiled. `scripts/install.sh` uses the same
-/// place, so the first update does not start from nothing.
+/// Where downloads are unpacked.
 pub(crate) fn workspace_dir() -> Option<PathBuf> {
     dev_override("KEYWARD_DEV_UPDATE_DIR")
         .map(PathBuf::from)
         .or_else(|| dirs::cache_dir().map(|cache| cache.join("Keyward")))
 }
 
-/// An app started from Finder gets a bare `PATH`, without Rust or Homebrew.
-fn search_path() -> OsString {
-    let mut places: Vec<PathBuf> = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        places.push(home.join(".cargo/bin"));
-    }
-    places.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-    if let Some(path) = std::env::var_os("PATH") {
-        places.extend(std::env::split_paths(&path));
-    }
-    std::env::join_paths(places).unwrap_or_default()
-}
-
-fn tool(program: &str) -> Command {
-    let mut command = Command::new(program);
-    command
-        .env("PATH", search_path())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        // Gives up on a connection that stalls instead of waiting forever.
-        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
-        .env("GIT_HTTP_LOW_SPEED_TIME", "30")
-        .env("CARGO_TERM_COLOR", "never")
-        .stdin(Stdio::null());
-    command
-}
-
-fn succeeds(program: &str, arguments: &[&str]) -> bool {
-    tool(program)
-        .args(arguments)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-/// Without the command line tools `git` only opens an installer dialog.
-fn require_git() -> Result<(), String> {
-    if succeeds("/usr/bin/xcode-select", &["--print-path"]) {
-        Ok(())
+/// A program that ships with the system, never one found on the `PATH`.
+fn system_tool(name: &str) -> Command {
+    let path = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("System32")
+            .join(format!("{name}.exe"))
     } else {
-        Err("Faltan las herramientas de Xcode. Instálalas con «xcode-select --install».".into())
-    }
+        Path::new("/usr/bin").join(name)
+    };
+    quiet(Command::new(path))
 }
 
-/// Everything a build needs, checked before spending minutes on it.
-pub(crate) fn preflight() -> Result<(), String> {
-    require_git()?;
-    if !succeeds("cargo", &["--version"]) {
-        return Err("No se encontró Rust. Instálalo desde https://rustup.rs.".into());
+/// Keeps a tool from reading the terminal or opening a console window of its own.
+fn quiet(mut command: Command) -> Command {
+    command.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
     }
-    if !succeeds("/usr/bin/xcrun", &["--sdk", "macosx", "metal", "--version"]) {
-        return Err("Falta el compilador de Metal. Instala Xcode y ejecuta \
-             «xcodebuild -downloadComponent MetalToolchain»."
-            .into());
-    }
-    Ok(())
+    command
 }
 
-/// The newest release of a repository, whether or not it is newer than this one.
+fn curl(url: &str) -> Command {
+    let mut command = system_tool("curl");
+    // `--disable` comes first: the user's `.curlrc` must not change what is printed.
+    command.args([
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--connect-timeout",
+        "20",
+    ]);
+    if url.starts_with("https://") {
+        command.args(["--proto", "=https", "--proto-redir", "=https"]);
+    }
+    command
+}
+
+fn reason(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map_or_else(|| output.status.to_string(), str::to_owned)
+}
+
+/// What `releases/latest` answered: it redirects to the tag of the latest release,
+/// or to the list of releases when there is none.
+fn released(status: &str, redirect: &str) -> Result<Option<Release>, String> {
+    if status == "404" {
+        return Err("No se encontró el repositorio de las versiones.".into());
+    }
+    if status.starts_with('3') {
+        if let Some((_, tag)) = redirect.split_once("/releases/tag/") {
+            let number = tag.strip_prefix('v').and_then(version);
+            return Ok(number.map(|version| Release {
+                version,
+                tag: tag.to_owned(),
+            }));
+        }
+        if redirect.ends_with("/releases") {
+            return Ok(None);
+        }
+    }
+    Err(format!(
+        "El repositorio respondió algo inesperado (código {status})."
+    ))
+}
+
+/// The latest release of a repository, whether or not it is newer than this one.
 pub(crate) fn find(repository: &str) -> Result<Option<Release>, String> {
-    require_git()?;
-    let output = tool("git")
-        .args(["ls-remote", "--tags", "--", repository])
+    let nowhere = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let output = curl(repository)
+        .args(["--head", "--max-time", "30", "--output", nowhere])
+        .args(["--write-out", "%{http_code} %{redirect_url}"])
+        .arg(format!("{repository}/releases/latest"))
         .output()
-        .map_err(|error| format!("No se pudo ejecutar git: {error}"))?;
+        .map_err(|error| format!("No se pudo ejecutar curl: {error}"))?;
     if !output.status.success() {
-        let reason = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
             "No se pudo consultar el repositorio: {}",
-            reason.trim().lines().last().unwrap_or("git falló")
+            reason(&output)
         ));
     }
-    Ok(latest(&String::from_utf8_lossy(&output.stdout)))
+    let answer = String::from_utf8_lossy(&output.stdout);
+    let answer = answer.trim();
+    let (status, redirect) = answer.split_once(' ').unwrap_or((answer, ""));
+    released(status, redirect)
 }
 
 pub(crate) enum Progress {
@@ -211,30 +209,13 @@ pub(crate) enum Progress {
     Finished(Result<(), String>),
 }
 
+/// An update under way. Dropping it stops it, unless it is already replacing the app.
 #[derive(Default)]
-struct Control {
-    cancelled: bool,
-    /// Leader of the process group now running.
-    running: Option<u32>,
-}
-
-/// A build under way. Dropping it stops whatever it is running.
-#[derive(Default)]
-pub(crate) struct Job(Arc<Mutex<Control>>);
+pub(crate) struct Job(Arc<AtomicBool>);
 
 impl Job {
     pub(crate) fn cancel(&self) {
-        let Ok(mut control) = self.0.lock() else {
-            return;
-        };
-        control.cancelled = true;
-        if let Some(leader) = control.running.take() {
-            // The whole group: cargo and the compilers it started.
-            let _ = Command::new("/bin/kill")
-                .args(["-TERM", &format!("-{leader}")])
-                .stderr(Stdio::null())
-                .status();
-        }
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -244,29 +225,276 @@ impl Drop for Job {
     }
 }
 
+fn check(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::SeqCst) {
+        Err(CANCELLED.into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Runs a tool to its end, or kills it when the update is cancelled. Only for tools
+/// that print little: their output is read once they are done.
+fn run(
+    command: &mut Command,
+    cancelled: &AtomicBool,
+    mut meanwhile: impl FnMut(),
+) -> Result<Output, String> {
+    let failed = |error: io::Error| format!("No se pudo ejecutar un paso: {error}");
+    check(cancelled)?;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(failed)?;
+    while child.try_wait().map_err(failed)?.is_none() {
+        if let Err(message) = check(cancelled) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(message);
+        }
+        meanwhile();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let output = child.wait_with_output().map_err(failed)?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(reason(&output))
+    }
+}
+
+fn download(
+    url: &str,
+    to: &Path,
+    cancelled: &AtomicBool,
+    report: &impl Fn(Progress),
+) -> Result<(), String> {
+    let mut command = curl(url);
+    command
+        .args(["--fail", "--location", "--max-redirs", "5"])
+        // Gives up on a connection that stalls instead of waiting forever.
+        .args(["--speed-limit", "1000", "--speed-time", "30", "--output"])
+        .arg(to)
+        .arg(url);
+    let mut seen = 0;
+    run(&mut command, cancelled, || {
+        let size = fs::metadata(to).map_or(0, |found| found.len());
+        if size != seen {
+            seen = size;
+            report(Progress::Line(format!(
+                "{:.1} MB descargados",
+                size as f64 / 1_000_000.
+            )));
+        }
+    })
+    .map(drop)
+    .map_err(|error| {
+        if error == CANCELLED {
+            error
+        } else {
+            format!("No se pudo descargar la versión: {error}")
+        }
+    })
+}
+
+fn sha256(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut context = digest::Context::new(&digest::SHA256);
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        context.update(&buffer[..read]);
+    }
+    Ok(context
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Compares a download with the sum published next to it (`<hex>  <name>`).
+fn verify_sum(file: &Path, sum: &Path) -> Result<(), String> {
+    let unreadable = |error: io::Error| format!("No se pudo leer la descarga: {error}");
+    let published = fs::read_to_string(sum).map_err(unreadable)?;
+    let expected = published.split_whitespace().next().unwrap_or_default();
+    if sha256(file)
+        .map_err(unreadable)?
+        .eq_ignore_ascii_case(expected)
+    {
+        Ok(())
+    } else {
+        Err("La descarga no coincide con su suma de verificación. No se instaló nada.".into())
+    }
+}
+
+/// The program inside what a release unpacks to.
+fn executable(app: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        app.join("Contents/MacOS/keyward")
+    } else {
+        app.to_owned()
+    }
+}
+
+fn unpack(archive: &Path, into: &Path, cancelled: &AtomicBool) -> Result<PathBuf, String> {
+    fs::create_dir_all(into).map_err(|error| format!("No se pudo descomprimir: {error}"))?;
+    let (mut command, name) = if cfg!(target_os = "macos") {
+        let mut command = system_tool("ditto");
+        command.args(["-x", "-k"]).arg(archive).arg(into);
+        (command, "Keyward.app")
+    } else {
+        let mut command = system_tool("tar");
+        command.arg("-xf").arg(archive).arg("-C").arg(into);
+        (command, "keyward.exe")
+    };
+    run(&mut command, cancelled, || {})?;
+    let app = into.join(name);
+    if app.exists() {
+        Ok(app)
+    } else {
+        Err(format!("La descarga no contiene {name}."))
+    }
+}
+
+/// An intact build of the release it claims to be, before it replaces anything.
+fn verify_app(app: &Path, release: &Release, cancelled: &AtomicBool) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        let mut signature = system_tool("codesign");
+        signature.args(["--verify", "--deep", "--strict"]).arg(app);
+        run(&mut signature, cancelled, || {})
+            .map_err(|error| format!("La app descargada está dañada: {error}"))?;
+    }
+    let mut ask = quiet(Command::new(executable(app)));
+    ask.arg("--version");
+    let output = run(&mut ask, cancelled, || {})
+        .map_err(|error| format!("La app descargada no arranca: {error}"))?;
+    let found = String::from_utf8_lossy(&output.stdout);
+    if found.trim() == release.name() {
+        Ok(())
+    } else {
+        Err(format!(
+            "La descarga dice ser la versión «{}» y no la {}.",
+            found.trim(),
+            release.name()
+        ))
+    }
+}
+
+/// `path` with something appended to its name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// Puts `new` where `destination` is. The old one is moved aside rather than
+/// overwritten: Windows allows renaming a running program, not deleting it.
+fn swap(new: &Path, destination: &Path) -> Result<(), String> {
+    let failed = |error: String| format!("No se pudo reemplazar la app: {error}");
+    let staged = beside(destination, ".new");
+    let old = beside(destination, &format!(".{}.old", std::process::id()));
+    for leftover in [&staged, &old] {
+        if leftover.exists() {
+            remove(leftover).map_err(|error| failed(error.to_string()))?;
+        }
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
+    }
+    if new.is_dir() {
+        // `ditto` keeps what the signature depends on.
+        let mut copy = system_tool("ditto");
+        copy.arg(new).arg(&staged);
+        run(&mut copy, &AtomicBool::new(false), || {}).map_err(failed)?;
+    } else {
+        fs::copy(new, &staged).map_err(|error| failed(error.to_string()))?;
+    }
+    let existed = destination.exists();
+    if existed {
+        fs::rename(destination, &old).map_err(|error| failed(error.to_string()))?;
+    }
+    if let Err(error) = fs::rename(&staged, destination) {
+        if existed {
+            let _ = fs::rename(&old, destination);
+        }
+        return Err(failed(error.to_string()));
+    }
+    if existed {
+        // A running program stays until the next start.
+        let _ = remove(&old);
+    }
+    Ok(())
+}
+
+/// The apps that earlier updates moved aside.
+fn leftovers(destination: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".old"))
+                .is_some_and(|id| id.parse::<u32>().is_ok())
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Removes, without holding up the start, what earlier updates left behind.
+pub(crate) fn clean_up() {
+    std::thread::spawn(|| {
+        if let Some(destination) = destination() {
+            for leftover in leftovers(&destination) {
+                let _ = remove(&leftover);
+            }
+        }
+        // Version 0.2 compiled every release here, over a gigabyte of it.
+        if !cfg!(debug_assertions)
+            && let Some(directory) = workspace_dir()
+        {
+            let _ = fs::remove_dir_all(directory.join("source"));
+            let _ = fs::remove_file(directory.join("update.log"));
+        }
+    });
+}
+
 pub(crate) struct Plan {
     pub(crate) repository: String,
     pub(crate) release: Release,
-    /// Holds the checkout, the compiled artifacts and the log.
+    /// Holds the download while it is checked.
     pub(crate) directory: PathBuf,
     pub(crate) destination: PathBuf,
 }
 
 impl Plan {
-    pub(crate) fn log(&self) -> PathBuf {
-        self.directory.join("update.log")
-    }
-
-    /// Builds and installs on a thread of its own, reporting as it goes.
-    pub(crate) fn start(
-        self,
-        check_tools: bool,
-        report: impl Fn(Progress) + Send + 'static,
-    ) -> Job {
+    /// Downloads and installs on a thread of its own, reporting as it goes.
+    pub(crate) fn start(self, report: impl Fn(Progress) + Send + 'static) -> Job {
         let job = Job::default();
-        let control = job.0.clone();
+        let cancelled = job.0.clone();
         std::thread::spawn(move || {
-            let result = self.run(check_tools, &control, &report);
+            let work = self.directory.join("download");
+            let result = self.run(&work, &cancelled, &report);
+            let _ = fs::remove_dir_all(work);
             report(Progress::Finished(result));
         });
         job
@@ -274,209 +502,174 @@ impl Plan {
 
     fn run(
         &self,
-        check_tools: bool,
-        control: &Mutex<Control>,
+        work: &Path,
+        cancelled: &AtomicBool,
         report: &impl Fn(Progress),
     ) -> Result<(), String> {
-        report(Progress::Step("Comprobando herramientas".into()));
-        if check_tools {
-            preflight()?;
+        // macOS runs a freshly downloaded app from a read-only copy of itself.
+        if self
+            .destination
+            .components()
+            .any(|part| part.as_os_str() == "AppTranslocation")
+        {
+            return Err("Mueve Keyward a Aplicaciones, vuelve a abrirla y reintenta.".into());
         }
-        let source = self.directory.join("source");
-        std::fs::create_dir_all(&source)
-            .map_err(|error| format!("No se pudo crear {}: {error}", source.display()))?;
-        let mut log = File::create(self.log())
-            .map_err(|error| format!("No se pudo escribir el registro: {error}"))?;
-        let mut step = |command: &mut Command| {
-            command.current_dir(&source);
-            stream(command, control, &mut log, report)
-        };
-        let git = |arguments: &[&str]| {
-            let mut command = tool("git");
-            command.args(arguments);
-            command
-        };
-
-        report(Progress::Step(format!("Descargando {}", self.release.tag)));
-        if !source.join(".git").exists() {
-            step(&mut git(&["init", "--quiet"]))?;
-        }
-        let reference = format!("refs/tags/{}", self.release.tag);
-        step(&mut git(&[
-            "fetch",
-            "--depth",
-            "1",
-            "--no-tags",
-            "--force",
-            "--",
-            &self.repository,
-            &reference,
-        ]))?;
-        step(&mut git(&[
-            "checkout",
-            "--quiet",
-            "--force",
-            "--detach",
-            "FETCH_HEAD",
-        ]))?;
-        // Ignored files stay, so the compiled dependencies are reused.
-        step(&mut git(&["clean", "--quiet", "--force", "-d"]))?;
-        let head = git(&["rev-parse", "HEAD"])
-            .current_dir(&source)
-            .output()
-            .map_err(|error| format!("No se pudo ejecutar git: {error}"))?;
-        if String::from_utf8_lossy(&head.stdout).trim() != self.release.commit {
-            return Err(format!(
-                "La etiqueta {} cambió desde que se encontró. Vuelve a buscar.",
-                self.release.tag
-            ));
-        }
-
-        let mut build = tool("/bin/sh");
-        build.arg(SCRIPT).env("KEYWARD_APP_DEST", &self.destination);
-        step(&mut build)
+        let _ = fs::remove_dir_all(work);
+        fs::create_dir_all(work)
+            .map_err(|error| format!("No se pudo crear {}: {error}", work.display()))?;
+        report(Progress::Step(format!(
+            "Descargando Keyward {}",
+            self.release.name()
+        )));
+        let url = format!(
+            "{}/releases/download/{}/{ASSET}",
+            self.repository, self.release.tag
+        );
+        let archive = work.join(ASSET);
+        let sum = work.join(format!("{ASSET}.sha256"));
+        download(&format!("{url}.sha256"), &sum, cancelled, &|_| {})?;
+        download(&url, &archive, cancelled, report)?;
+        report(Progress::Step("Verificando la descarga".into()));
+        verify_sum(&archive, &sum)?;
+        let app = unpack(&archive, &work.join("unpacked"), cancelled)?;
+        verify_app(&app, &self.release, cancelled)?;
+        check(cancelled)?;
+        report(Progress::Step("Instalando".into()));
+        swap(&app, &self.destination)
     }
 }
 
-/// Runs one command in its own process group, passing on every line it prints.
-fn stream(
-    command: &mut Command,
-    control: &Mutex<Control>,
-    log: &mut File,
-    report: &impl Fn(Progress),
-) -> Result<(), String> {
-    let cancelled = || "Actualización cancelada.".to_owned();
-    let failed = |error: std::io::Error| format!("No se pudo ejecutar la compilación: {error}");
-    let (reader, writer) = std::io::pipe().map_err(failed)?;
-    command
-        .stdout(writer.try_clone().map_err(failed)?)
-        .stderr(writer)
-        .process_group(0);
-    let mut child = {
-        let mut control = control.lock().map_err(|_| cancelled())?;
-        if control.cancelled {
-            return Err(cancelled());
-        }
-        let child = command.spawn().map_err(failed)?;
-        control.running = Some(child.id());
-        child
-    };
-    // The command still holds the writing end; reading would never finish.
-    command.stdout(Stdio::null()).stderr(Stdio::null());
-
-    let mut reader = BufReader::new(reader);
-    let mut bytes = Vec::new();
-    let mut last = String::new();
-    while reader.read_until(b'\n', &mut bytes).map_err(failed)? > 0 {
-        let line = String::from_utf8_lossy(&bytes).trim_end().to_owned();
-        bytes.clear();
-        let _ = writeln!(log, "{line}");
-        if let Some(step) = line.strip_prefix(STEP_MARK) {
-            report(Progress::Step(step.to_owned()));
-        } else if !line.trim().is_empty() {
-            last.clone_from(&line);
-            report(Progress::Line(line));
-        }
+/// Opens the replaced app. On macOS only once this process is gone.
+pub(crate) fn relaunch(app: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut command = quiet(Command::new("/bin/sh"));
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command
+            .args([
+                "-c",
+                r#"while kill -0 "$0" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open -n "$1""#,
+            ])
+            .arg(std::process::id().to_string())
+            .arg(app)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(drop)
     }
-    let status = child.wait().map_err(failed)?;
-    let mut control = control.lock().map_err(|_| cancelled())?;
-    control.running = None;
-    if control.cancelled {
-        Err(cancelled())
-    } else if status.success() {
-        Ok(())
-    } else if last.is_empty() {
-        Err(format!("Un paso terminó con error ({status})."))
-    } else {
-        Err(last.trim().to_owned())
+    #[cfg(not(unix))]
+    {
+        Command::new(app).spawn().map(drop)
     }
-}
-
-/// Opens the replaced app once this process is gone.
-pub(crate) fn relaunch(app: &Path) -> std::io::Result<()> {
-    Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"while kill -0 "$0" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open -n "$1""#,
-        ])
-        .arg(std::process::id().to_string())
-        .arg(app)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map(drop)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, time::Duration};
+    use std::{
+        collections::HashMap,
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::mpsc,
+    };
 
     use super::*;
 
-    #[test]
-    fn the_highest_release_tag_wins() {
-        let listing = "aaa\trefs/tags/v0.9.0\n\
-                       bbb\trefs/tags/v0.10.0\n\
-                       ccc\trefs/tags/v0.10.0^{}\n\
-                       ddd\trefs/tags/v0.2.0\n\
-                       eee\trefs/tags/v1.0.0-rc1\n\
-                       fff\trefs/tags/nightly\n\
-                       ggg\trefs/heads/v9.0.0\n";
-        let release = latest(listing).unwrap();
-        assert_eq!(release.tag, "v0.10.0");
-        assert_eq!(release.commit, "ccc");
-        assert_eq!(release.name(), "0.10.0");
-        assert_eq!(latest("aaa\trefs/tags/other\n"), None);
-        for invalid in ["1.2", "1.2.3.4", "1.2.x", "+1.2.3", ""] {
-            assert_eq!(version(invalid), None, "{invalid}");
+    enum Reply {
+        Redirect(&'static str),
+        Body(Vec<u8>),
+        /// Promises more than it ever sends.
+        Stall,
+    }
+
+    /// A stand-in for the repository, and its address.
+    fn serve(routes: Vec<(String, Reply)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let routes: Arc<HashMap<_, _>> = Arc::new(routes.into_iter().collect());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let routes = routes.clone();
+                std::thread::spawn(move || answer(stream, &routes));
+            }
+        });
+        address
+    }
+
+    fn answer(mut stream: std::net::TcpStream, routes: &HashMap<String, Reply>) -> Option<()> {
+        let mut lines = BufReader::new(stream.try_clone().ok()?).lines();
+        let request = lines.next()?.ok()?;
+        while !lines.next()?.ok()?.is_empty() {}
+        let mut words = request.split(' ');
+        let (method, path) = (words.next()?, words.next()?);
+        let head = |status: &str, length: usize, extra: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\n{extra}Connection: close\r\n\r\n"
+            )
+        };
+        match routes.get(path) {
+            Some(Reply::Redirect(to)) => stream
+                .write_all(head("302 Found", 0, &format!("Location: {to}\r\n")).as_bytes())
+                .ok()?,
+            Some(Reply::Body(body)) => {
+                stream
+                    .write_all(head("200 OK", body.len(), "").as_bytes())
+                    .ok()?;
+                if method != "HEAD" {
+                    stream.write_all(body).ok()?;
+                }
+            }
+            Some(Reply::Stall) => {
+                stream
+                    .write_all(head("200 OK", 1_000_000, "").as_bytes())
+                    .ok()?;
+                stream.write_all(&[0; 4096]).ok()?;
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            None => stream
+                .write_all(head("404 Not Found", 0, "").as_bytes())
+                .ok()?,
         }
-        assert!(version(CURRENT).is_some());
+        Some(())
     }
 
-    #[test]
-    fn only_a_bundled_executable_has_a_bundle() {
-        assert_eq!(
-            bundle_of(Path::new("/Apps/Keyward.app/Contents/MacOS/keyward")),
-            Some("/Apps/Keyward.app".into())
-        );
-        assert_eq!(bundle_of(Path::new("/repo/target/debug/keyward")), None);
+    fn release() -> Release {
+        Release {
+            version: [9, 0, 0],
+            tag: "v9.0.0".into(),
+        }
     }
 
-    fn git(directory: &Path, arguments: &[&str]) {
-        let status = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
-            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
-            .args(arguments)
-            .current_dir(directory)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {arguments:?}");
+    /// The two files a release publishes, with the sum given or the right one.
+    fn published(archive: Vec<u8>, sum: Option<&str>) -> Vec<(String, Reply)> {
+        let sum = sum.map(str::to_owned).unwrap_or_else(|| {
+            digest::digest(&digest::SHA256, &archive)
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        });
+        let path = format!("/releases/download/v9.0.0/{ASSET}");
+        vec![
+            (
+                format!("{path}.sha256"),
+                Reply::Body(format!("{sum}  {ASSET}\n").into_bytes()),
+            ),
+            (path, Reply::Body(archive)),
+        ]
     }
 
-    /// A repository whose build script is the one given, tagged `v9.0.0`.
-    fn repository_with(script: &str) -> tempfile::TempDir {
-        let origin = tempfile::tempdir().unwrap();
-        std::fs::create_dir(origin.path().join("scripts")).unwrap();
-        std::fs::write(origin.path().join(SCRIPT), script).unwrap();
-        git(origin.path(), &["init", "--quiet"]);
-        git(origin.path(), &["add", "."]);
-        git(origin.path(), &["commit", "--quiet", "-m", "release"]);
-        git(origin.path(), &["tag", "-a", "v9.0.0", "-m", "v9.0.0"]);
-        origin
-    }
-
-    fn plan(origin: &Path, work: &Path) -> Plan {
-        let repository = origin.display().to_string();
-        let release = find(&repository).unwrap().unwrap();
-        assert!(release.is_newer());
-        Plan {
+    fn start(repository: String, work: &Path) -> (Job, mpsc::Receiver<Progress>) {
+        let (sender, events) = mpsc::channel();
+        let job = Plan {
             repository,
-            release,
+            release: release(),
             directory: work.join("cache"),
-            destination: work.join("Keyward.app"),
+            destination: work.join("installed"),
         }
+        .start(move |progress| {
+            let _ = sender.send(progress);
+        });
+        (job, events)
     }
 
     fn finish(events: &mpsc::Receiver<Progress>) -> (Result<(), String>, Vec<String>) {
@@ -490,60 +683,141 @@ mod tests {
         }
     }
 
-    fn start(plan: Plan) -> (Job, mpsc::Receiver<Progress>) {
-        let (sender, events) = mpsc::channel();
-        let job = plan.start(false, move |progress| {
-            let _ = sender.send(progress);
-        });
-        (job, events)
+    #[test]
+    fn the_latest_release_is_read_from_the_redirect() {
+        let found = released("302", "https://host/a/b/releases/tag/v0.10.0").unwrap();
+        assert_eq!(found.unwrap().name(), "0.10.0");
+        assert_eq!(released("302", "https://host/a/b/releases"), Ok(None));
+        assert_eq!(
+            released("302", "https://host/a/b/releases/tag/nightly"),
+            Ok(None)
+        );
+        assert!(released("301", "https://host/a/renamed/releases/latest").is_err());
+        assert!(released("200", "").is_err());
+        for invalid in ["1.2", "1.2.3.4", "1.2.x", "+1.2.3", ""] {
+            assert_eq!(version(invalid), None, "{invalid}");
+        }
+        assert!(version(CURRENT).is_some());
     }
 
     #[test]
-    fn a_release_is_fetched_and_its_script_installs_it() {
-        let origin = repository_with(
-            "echo '==> Instalando'\necho hecho\necho nuevo > \"$KEYWARD_APP_DEST\"\n",
-        );
+    fn a_repository_is_asked_for_its_latest_release() {
+        let repository = serve(vec![(
+            "/releases/latest".into(),
+            Reply::Redirect("/releases/tag/v9.0.0"),
+        )]);
+        assert_eq!(find(&repository), Ok(Some(release())));
+        assert!(release().is_newer());
+        let empty = serve(vec![(
+            "/releases/latest".into(),
+            Reply::Redirect("/releases"),
+        )]);
+        assert_eq!(find(&empty), Ok(None));
+        assert!(find(&serve(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn a_download_that_does_not_match_its_sum_installs_nothing() {
+        let repository = serve(published(b"alterado".to_vec(), Some(&"0".repeat(64))));
         let work = tempfile::tempdir().unwrap();
-        // Twice: the second time the checkout is already there.
+        let (_job, events) = start(repository, work.path());
+        assert!(finish(&events).0.unwrap_err().contains("no coincide"));
+        assert!(!work.path().join("installed").exists());
+        assert!(!work.path().join("cache/download").exists());
+    }
+
+    #[test]
+    fn a_missing_build_is_explained_and_a_download_can_be_cancelled() {
+        let work = tempfile::tempdir().unwrap();
+        let (_job, events) = start(serve(Vec::new()), work.path());
+        assert!(finish(&events).0.unwrap_err().contains("404"));
+
+        let mut routes = published(Vec::new(), None);
+        routes[1].1 = Reply::Stall;
+        let (job, events) = start(serve(routes), work.path());
+        while !matches!(
+            events.recv_timeout(Duration::from_secs(30)).unwrap(),
+            Progress::Line(_)
+        ) {}
+        job.cancel();
+        assert_eq!(finish(&events).0, Err(CANCELLED.to_owned()));
+    }
+
+    #[test]
+    fn swapping_replaces_what_was_there_and_leaves_nothing_behind() {
+        let work = tempfile::tempdir().unwrap();
+        let (new, installed) = (work.path().join("new"), work.path().join("installed"));
+        for content in ["uno", "dos"] {
+            fs::write(&new, content).unwrap();
+            swap(&new, &installed).unwrap();
+            assert_eq!(fs::read_to_string(&installed).unwrap(), content);
+        }
+        assert_eq!(fs::read_dir(work.path()).unwrap().count(), 2);
+        let aside = beside(&installed, ".123.old");
+        fs::write(&aside, "viejo").unwrap();
+        fs::write(beside(&installed, ".copia.old"), "ajeno").unwrap();
+        assert_eq!(leftovers(&installed), vec![aside]);
+    }
+
+    #[test]
+    fn only_a_bundled_executable_has_a_bundle() {
+        assert_eq!(
+            bundle_of(Path::new("/Apps/Keyward.app/Contents/MacOS/keyward")),
+            Some("/Apps/Keyward.app".into())
+        );
+        assert_eq!(bundle_of(Path::new("/repo/target/debug/keyward")), None);
+    }
+
+    /// A signed bundle whose executable only says which version it is, zipped the
+    /// way releases are.
+    #[cfg(target_os = "macos")]
+    fn archive(says: &str) -> Vec<u8> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let work = tempfile::tempdir().unwrap();
+        let app = work.path().join("Keyward.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::write(
+            app.join("Contents/Info.plist"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\
+             <key>CFBundleExecutable</key><string>keyward</string>\
+             <key>CFBundleIdentifier</key><string>com.keyward.test</string>\
+             </dict></plist>",
+        )
+        .unwrap();
+        let program = executable(&app);
+        fs::write(&program, format!("#!/bin/sh\necho {says}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let go = AtomicBool::new(false);
+        let mut sign = system_tool("codesign");
+        sign.args(["--force", "--sign", "-"]).arg(&app);
+        run(&mut sign, &go, || {}).unwrap();
+        let zip = work.path().join(ASSET);
+        let mut pack = system_tool("ditto");
+        pack.args(["-c", "-k", "--keepParent"]).arg(&app).arg(&zip);
+        run(&mut pack, &go, || {}).unwrap();
+        fs::read(zip).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_published_app_is_downloaded_checked_and_installed() {
+        let repository = serve(published(archive("9.0.0"), None));
+        let work = tempfile::tempdir().unwrap();
+        // Twice: the second time there is an app to replace.
         for _ in 0..2 {
-            let (_job, events) = start(plan(origin.path(), work.path()));
+            let (_job, events) = start(repository.clone(), work.path());
             let (result, seen) = finish(&events);
             assert_eq!(result, Ok(()), "{seen:?}");
             assert!(seen.contains(&"# Instalando".to_owned()));
-            assert!(seen.contains(&"hecho".to_owned()));
         }
-        let installed = std::fs::read_to_string(work.path().join("Keyward.app")).unwrap();
-        assert_eq!(installed, "nuevo\n");
-    }
+        let installed = work.path().join("installed");
+        assert!(executable(&installed).exists());
+        verify_app(&installed, &release(), &AtomicBool::new(false)).unwrap();
 
-    #[test]
-    fn a_moved_tag_is_not_built() {
-        let origin = repository_with("echo no\n");
-        let work = tempfile::tempdir().unwrap();
-        let mut plan = plan(origin.path(), work.path());
-        plan.release.commit = "0".repeat(40);
-        let (_job, events) = start(plan);
-        let (result, seen) = finish(&events);
-        assert!(result.unwrap_err().contains("cambió"));
-        assert!(!seen.contains(&"no".to_owned()));
-    }
-
-    #[test]
-    fn a_failing_script_explains_itself_and_cancelling_stops_it() {
-        let origin = repository_with("echo 'sin espacio' >&2\nexit 3\n");
-        let work = tempfile::tempdir().unwrap();
-        let (_job, events) = start(plan(origin.path(), work.path()));
-        assert_eq!(finish(&events).0, Err("sin espacio".to_owned()));
-
-        let origin = repository_with("echo empezando\nsleep 60\necho tarde\n");
-        let (job, events) = start(plan(origin.path(), work.path()));
-        while !matches!(
-            events.recv_timeout(Duration::from_secs(30)).unwrap(),
-            Progress::Line(line) if line == "empezando"
-        ) {}
-        job.cancel();
-        let (result, seen) = finish(&events);
-        assert_eq!(result, Err("Actualización cancelada.".to_owned()));
-        assert!(!seen.contains(&"tarde".to_owned()));
+        let mislabelled = serve(published(archive("8.0.0"), None));
+        let (_job, events) = start(mislabelled, work.path());
+        assert!(finish(&events).0.unwrap_err().contains("8.0.0"));
+        verify_app(&installed, &release(), &AtomicBool::new(false)).unwrap();
     }
 }

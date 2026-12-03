@@ -217,7 +217,7 @@ impl Workspace {
         if self.hosts.is_empty() {
             let action = button("monitor-new-host", "Nuevo host", Kind::Primary)
                 .icon(icons::PLUS)
-                .shortcut("⌘N")
+                .shortcut(keys("⌘N", "Ctrl+Shift+N"))
                 .run(motion, window, cx, |this, window, cx| {
                     this.new_host(window, cx)
                 });

@@ -322,13 +322,13 @@ impl Workspace {
                 .is_some_and(|text| !text.is_empty());
             entries.extend([
                 Entry::action("Copiar", Action::CopySelection(id))
-                    .shortcut("⌘C")
+                    .shortcut(keys("⌘C", "Ctrl+Shift+C"))
                     .enabled(terminal.selected_text().is_some()),
                 Entry::action("Pegar", Action::Paste(id))
-                    .shortcut("⌘V")
+                    .shortcut(keys("⌘V", "Ctrl+Shift+V"))
                     .enabled(connected && clipboard),
                 Entry::action("Seleccionar todo", Action::SelectAll(id))
-                    .shortcut("⌘A")
+                    .shortcut(keys("⌘A", "Ctrl+Shift+A"))
                     .enabled(tab.opened_shell),
                 Entry::Separator,
                 Entry::action("Limpiar historial", Action::ClearHistory(id))
@@ -346,7 +346,8 @@ impl Workspace {
                 Action::CopyText(tab.host.hostname.clone()),
             ),
             Entry::Separator,
-            Entry::action("Cerrar pestaña", Action::CloseSession(id)).shortcut("⌘W"),
+            Entry::action("Cerrar pestaña", Action::CloseSession(id))
+                .shortcut(keys("⌘W", "Ctrl+Shift+W")),
             Entry::action("Cerrar las demás", Action::CloseOtherSessions(id)).enabled(others),
         ]);
         self.open_menu(at, entries, window, cx);

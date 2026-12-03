@@ -1,4 +1,4 @@
-//! The updates screen: what is published, building it, and restarting into it.
+//! The updates screen: what is published, installing it, and restarting into it.
 use std::{path::PathBuf, time::Duration};
 
 use gpui::{Context, Div, FontWeight, SharedString, Window, div, prelude::*, px, rgb};
@@ -22,7 +22,7 @@ pub(crate) enum State {
     Checking,
     UpToDate,
     Available(Release),
-    Building {
+    Installing {
         release: Release,
         step: SharedString,
         line: SharedString,
@@ -34,7 +34,7 @@ pub(crate) enum State {
         app: PathBuf,
     },
     Failed {
-        /// What to build again; `None` when looking for it is what failed.
+        /// What to install again; `None` when looking for it is what failed.
         release: Option<Release>,
         message: SharedString,
     },
@@ -54,17 +54,20 @@ impl Updates {
         }
     }
 
-    /// A release waiting for the user: to build it, or to restart into it.
+    /// A release waiting for the user: to install it, or to restart into it.
     pub(crate) fn pending(&self) -> bool {
         matches!(self.state, State::Available(_) | State::Installed { .. })
     }
 
     fn busy(&self) -> bool {
-        matches!(self.state, State::Building { .. } | State::Installed { .. })
+        matches!(
+            self.state,
+            State::Installing { .. } | State::Installed { .. }
+        )
     }
 
     pub(crate) fn stop(&self) {
-        if let State::Building { job, .. } = &self.state {
+        if let State::Installing { job, .. } = &self.state {
             job.cancel();
         }
     }
@@ -131,7 +134,7 @@ impl Workspace {
         found: Result<Option<Release>, String>,
         cx: &mut Context<Self>,
     ) {
-        // A quiet check never talks over a build or a check the user started.
+        // A quiet check never talks over an install or a check the user started.
         if self.updates.busy() || !asked && matches!(self.updates.state, State::Checking) {
             return;
         }
@@ -155,7 +158,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn build_update(&mut self, release: Release, cx: &mut Context<Self>) {
+    fn install_update(&mut self, release: Release, cx: &mut Context<Self>) {
         if self.updates.busy() {
             return;
         }
@@ -163,7 +166,9 @@ impl Workspace {
         else {
             self.updates.state = State::Failed {
                 release: Some(release),
-                message: "Una compilación de desarrollo no se reemplaza a sí misma.".into(),
+                message: "No se pudo saber qué app reemplazar. Las compilaciones de desarrollo \
+                          no se reemplazan solas."
+                    .into(),
             };
             cx.notify();
             return;
@@ -175,10 +180,10 @@ impl Workspace {
             directory,
             destination: destination.clone(),
         }
-        .start(true, move |event| {
+        .start(move |event| {
             let _ = sender.send(event);
         });
-        self.updates.state = State::Building {
+        self.updates.state = State::Installing {
             release,
             step: "Preparando".into(),
             line: SharedString::default(),
@@ -188,7 +193,7 @@ impl Workspace {
         cx.spawn(async move |workspace, cx| {
             while let Some(event) = progress.recv().await {
                 let applied = workspace.update(cx, |this, cx| {
-                    this.build_progressed(event, &destination, cx)
+                    this.install_progressed(event, &destination, cx)
                 });
                 if applied.is_err() {
                     return;
@@ -199,8 +204,13 @@ impl Workspace {
         cx.notify();
     }
 
-    fn build_progressed(&mut self, event: Progress, app: &std::path::Path, cx: &mut Context<Self>) {
-        let State::Building {
+    fn install_progressed(
+        &mut self,
+        event: Progress,
+        app: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        let State::Installing {
             release,
             step,
             line,
@@ -243,7 +253,7 @@ impl Workspace {
     }
 
     fn cancel_update(&mut self, cx: &mut Context<Self>) {
-        if let State::Building {
+        if let State::Installing {
             job,
             step,
             cancelling,
@@ -294,7 +304,7 @@ impl Workspace {
         let header = page_header(
             "Actualizaciones",
             None,
-            Some("Keyward se compila en tu Mac a partir del código publicado."),
+            Some("Keyward descarga las versiones publicadas en GitHub."),
             None,
             div().child(source),
         );
@@ -320,8 +330,8 @@ impl Workspace {
                         .min_w_0()
                         .child(label("Buscar actualizaciones automáticamente"))
                         .child(hint(
-                            "Al abrir Keyward y una vez al día. Solo consulta las etiquetas del \
-                             repositorio; nunca instala sin que lo pidas.",
+                            "Al abrir Keyward y una vez al día. Solo consulta cuál es la última \
+                             versión; nunca instala sin que lo pidas.",
                         )),
                 )
                 .child(toggle.run(motion, window, cx, |this, _, cx| {
@@ -355,8 +365,8 @@ impl Workspace {
                             .child(preference)
                             .child(note(
                                 glyph(icons::SHIELD, 16., INK2),
-                                "Actualizar ejecuta el código publicado en el repositorio. Si \
-                                 quieres revisarlo antes, abre la versión en GitHub.",
+                                "Antes de instalar, la descarga se comprueba contra la suma \
+                                 publicada con ella. Tus hosts e identidades no se tocan.",
                             )),
                     ),
             )
@@ -376,8 +386,8 @@ impl Workspace {
                 format!("Disponible la versión {}", release.name()).into(),
                 Tone::Info,
             ),
-            State::Building { release, .. } => (
-                format!("Compilando la versión {}", release.name()).into(),
+            State::Installing { release, .. } => (
+                format!("Instalando la versión {}", release.name()).into(),
                 Tone::Info,
             ),
             State::Installed { release, .. } => (
@@ -428,19 +438,19 @@ impl Workspace {
                 )
             }
             State::Available(release) => {
-                let (build, page) = (release.clone(), update::release_page(release));
+                let (install, page) = (release.clone(), update::release_page(release));
                 card.child(paragraph(
-                    "Se descargará el código y se compilará aquí. La primera vez tarda varios \
-                     minutos y ocupa algunos GB; mientras tanto puedes seguir usando Keyward.",
+                    "Se descargará la versión publicada y reemplazará a esta. Mientras tanto \
+                     puedes seguir usando Keyward.",
                 ))
                 .child(
                     actions
                         .child(
-                            button("update-build", "Compilar e instalar", Kind::Primary).run(
+                            button("update-install", "Descargar e instalar", Kind::Primary).run(
                                 motion,
                                 window,
                                 cx,
-                                move |this, _, cx| this.build_update(build.clone(), cx),
+                                move |this, _, cx| this.install_update(install.clone(), cx),
                             ),
                         )
                         .child(button("update-notes", "Ver cambios", Kind::Secondary).run(
@@ -451,7 +461,7 @@ impl Workspace {
                         )),
                 )
             }
-            State::Building {
+            State::Installing {
                 step,
                 line,
                 cancelling,
@@ -505,15 +515,12 @@ impl Workspace {
             State::Failed { release, message } => {
                 let release = release.clone();
                 let message = message.clone();
-                let log = update::workspace_dir()
-                    .map(|directory| directory.join("update.log"))
-                    .filter(|log| release.is_some() && log.exists());
                 let again = match release {
                     Some(release) => button("update-retry", "Reintentar", Kind::Primary).run(
                         motion,
                         window,
                         cx,
-                        move |this, _, cx| this.build_update(release.clone(), cx),
+                        move |this, _, cx| this.install_update(release.clone(), cx),
                     ),
                     None => look("update-recheck", "Reintentar").run(
                         motion,
@@ -522,16 +529,8 @@ impl Workspace {
                         |this, _, cx| this.check_updates(true, cx),
                     ),
                 };
-                let log = log.map(|log| {
-                    button("update-log", "Mostrar registro", Kind::Secondary).run(
-                        motion,
-                        window,
-                        cx,
-                        move |_, _, cx| cx.reveal_path(&log),
-                    )
-                });
                 card.child(banner(Tone::Danger, message, None))
-                    .child(actions.child(again).children(log))
+                    .child(actions.child(again))
             }
         }
     }

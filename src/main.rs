@@ -1,3 +1,6 @@
+// Without this, Windows opens a console next to the window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod appearance_ui;
 mod blocks;
 mod branding;
@@ -37,6 +40,15 @@ use hosts::HostStore;
 use workspace::Workspace;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // An update asks this of a download before installing it: it must touch nothing.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == "--version")
+    {
+        println!("{}", update::CURRENT);
+        return Ok(());
+    }
+    update::clean_up();
     let data_dir = if cfg!(debug_assertions) {
         std::env::var_os("KEYWARD_DEV_DATA_DIR").map(std::path::PathBuf::from)
     } else {

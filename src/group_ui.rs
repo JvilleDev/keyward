@@ -284,7 +284,7 @@ impl Workspace {
                     )
                     .child(
                         button("save-group", save, Kind::Primary)
-                            .shortcut("⌘S")
+                            .shortcut(keys("⌘S", "Ctrl+Shift+S"))
                             .working(self.saving)
                             .run(motion, window, cx, |this, _, cx| this.save_group(cx)),
                     ),

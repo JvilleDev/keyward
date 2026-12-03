@@ -496,7 +496,7 @@ impl Workspace {
             .child(div().flex_1().min_w_0().child(self.search.clone()))
             .map(|search| {
                 if empty {
-                    search.child(kbd("⌘K", false))
+                    search.child(kbd(keys("⌘K", "Ctrl+Shift+K"), false))
                 } else {
                     search.child(
                         div()
@@ -595,7 +595,7 @@ impl Workspace {
                     actions = actions.child(search).child(
                         button("new-host", "Nuevo host", Kind::Primary)
                             .icon(icons::PLUS)
-                            .shortcut("⌘N")
+                            .shortcut(keys("⌘N", "Ctrl+Shift+N"))
                             .enabled(enabled)
                             .run(motion, window, cx, |this, window, cx| {
                                 this.new_host(window, cx)
@@ -643,7 +643,7 @@ impl Workspace {
                     .child(
                         button("empty-new", "Nuevo host", Kind::Primary)
                             .icon(icons::PLUS)
-                            .shortcut("⌘N")
+                            .shortcut(keys("⌘N", "Ctrl+Shift+N"))
                             .enabled(enabled)
                             .run(motion, window, cx, |this, window, cx| {
                                 this.new_host(window, cx)
