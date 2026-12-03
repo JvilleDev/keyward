@@ -14,13 +14,15 @@ use zeroize::Zeroizing;
 
 use crate::{
     context_menu::Entry,
+    host_header::Vitals,
     host_trust::{Conflict, TrustStore},
     hosts::Host,
     icons,
     menus::{Action, keygen_removal, ssh_command},
     motion::{Activate, MotionFrame, Palette, Rise},
     ssh::{self, Auth, Event, Failure, Reason, Secret, Target},
-    terminal::Terminal,
+    terminal::{self, Terminal},
+    terminal_theme::Header,
     text_field::TextField,
     theme::*,
     widgets::*,
@@ -89,6 +91,7 @@ struct SessionTab {
     host: Host,
     username: String,
     terminal: gpui::Entity<Terminal>,
+    vitals: Vitals,
     status: SessionStatus,
     opened_shell: bool,
     /// Asking before the saved fingerprint is forgotten.
@@ -385,8 +388,42 @@ impl Workspace {
             let appearance = self.appearance_for(host);
             tab.terminal
                 .update(cx, |terminal, cx| terminal.set_appearance(appearance, cx));
+            if matches!(tab.status, SessionStatus::Connected) {
+                let _ = tab.commands.try_send(self.metrics_command());
+            }
         }
         cx.notify();
+    }
+
+    /// Readings cost the server a command now and then; a hidden header asks none.
+    fn metrics_command(&self) -> ssh::Command {
+        ssh::Command::Metrics(self.appearance.header != Header::Hidden)
+    }
+
+    /// Measures how fast output arrives while a session stays connected.
+    fn follow_output(&self, id: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |workspace, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let connected = workspace.update(cx, |this, cx| {
+                    let shown = this.view == View::Sessions
+                        && this.ssh.active == Some(id)
+                        && this.appearance.header != Header::Hidden;
+                    let Some(tab) = this.ssh.tabs.iter_mut().find(|tab| tab.id == id) else {
+                        return false;
+                    };
+                    let received = tab.terminal.read(cx).received_lines();
+                    if tab.vitals.tick(received) && shown {
+                        cx.notify();
+                    }
+                    matches!(tab.status, SessionStatus::Connected)
+                });
+                if !matches!(connected, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Opens another tab with the host's current settings.
@@ -556,6 +593,7 @@ impl Workspace {
             host,
             username,
             terminal,
+            vitals: Vitals::default(),
             status: SessionStatus::Connecting,
             opened_shell: false,
             confirm_forget: false,
@@ -617,6 +655,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let focused = self.view == View::Sessions && self.ssh.active == Some(id);
+        let metrics = self.metrics_command();
         let Some(tab) = self.ssh.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
@@ -654,12 +693,15 @@ impl Workspace {
             Event::Connected => {
                 tab.status = SessionStatus::Connected;
                 tab.opened_shell = true;
+                let _ = tab.commands.try_send(metrics);
                 // A key approved on the way in is now on record.
                 self.pin = None;
+                self.follow_output(id, cx);
                 if focused && window.is_window_active() {
                     self.focus_terminal_on_next_frame(id, window, cx);
                 }
             }
+            Event::Metrics(reading) => tab.vitals.read(reading),
             Event::System(system) => {
                 let host = tab.host.clone();
                 self.remember_system(host.id, host.hostname, host.port, system, cx);
@@ -995,6 +1037,18 @@ impl Workspace {
                 .into_any_element()
         };
 
+        let header = tab.opened_shell.then(|| {
+            let lines = tab.terminal.read(cx).status().position;
+            self.host_header(
+                &tab.host,
+                &tab.vitals,
+                lines.map(|position| position.total),
+                ended,
+                motion,
+                window,
+                cx,
+            )
+        });
         let footer = self.session_bar(tab, motion, window, cx);
         let body = div()
             .flex_1()
@@ -1009,7 +1063,7 @@ impl Workspace {
                 }),
             )
             .child(body);
-        pane.child(body).child(footer)
+        pane.children(header.flatten()).child(body).child(footer)
     }
 
     /// The status line under a session; taller, with actions, once a shell ended.
@@ -1057,7 +1111,7 @@ impl Workspace {
                 return bar;
             }
             let host = tab.host.id;
-            return bar.child(div().flex_1()).child(
+            return counter(bar.child(div().flex_1()), tab.terminal.read(cx).status()).child(
                 button("ssh-appearance", "Apariencia", Kind::Ghost)
                     .small()
                     .on(CHROME)
@@ -1735,6 +1789,39 @@ impl Workspace {
         cx.write_to_clipboard(ClipboardItem::new_string(value));
         self.announce(confirmation, cx);
     }
+}
+
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// Adds the line and size counter of a terminal to the session bar.
+fn counter(bar: Div, status: terminal::Status) -> Div {
+    let item = |value: String| text(value).flex_shrink_0().whitespace_nowrap();
+    let separator = || text("·").flex_shrink_0().text_color(rgb(INK3));
+    let bar = bar.when_some(status.selected, |bar, lines| {
+        bar.child(badge(
+            counted(lines, "línea seleccionada", "líneas seleccionadas"),
+            Tone::Info,
+            None,
+        ))
+    });
+    let bar = match status.position {
+        Some(position) => bar
+            .child(
+                item(counted(position.total, "línea", "líneas"))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(INK)),
+            )
+            .child(separator())
+            .child(item(format!(
+                "Lín {}, Col {}",
+                position.line, position.column
+            ))),
+        None => bar.child(item("Pantalla completa".into())),
+    };
+    bar.child(separator())
+        .child(item(format!("{} × {}", status.cols, status.rows)))
 }
 
 /// The box that holds what a session has to say before its terminal.

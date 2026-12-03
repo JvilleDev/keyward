@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     host_trust::{Conflict, Trust, TrustStore},
+    monitor::{self, Metrics},
     prompt, system,
     vault::Vault,
 };
@@ -63,7 +64,12 @@ pub(crate) struct Target {
 
 pub(crate) enum Command {
     Input(Vec<u8>),
-    Resize { cols: u16, rows: u16 },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    /// Whether to report on the server beside the shell.
+    Metrics(bool),
     Close,
 }
 
@@ -76,6 +82,8 @@ pub(crate) enum Event {
     Passphrase(oneshot::Sender<Option<Zeroizing<String>>>),
     Connected,
     System(&'static str),
+    /// A reading of the server, or why there is none.
+    Metrics(Result<Box<Metrics>, String>),
     Data(Vec<u8>),
     Ended(Result<(), Failure>),
 }
@@ -621,6 +629,9 @@ async fn run(
     // Polled beside the shell so a slow server never delays the terminal.
     let probe = connection.exec(system::PROBE, PROBE_LIMIT);
     tokio::pin!(probe);
+    let (reporting, wanted) = watch::channel(false);
+    let readings = monitor::follow(&connection, wanted, events.clone());
+    tokio::pin!(readings);
     let mut exit_status = 0;
     loop {
         let command = if let Some(command) = pending.pop_front() {
@@ -647,6 +658,7 @@ async fn run(
                     }
                     continue;
                 },
+                () = &mut readings => continue,
                 _ = events.closed() => None,
             }
         };
@@ -664,6 +676,9 @@ async fn run(
                     channel.window_change(cols.max(1).into(), rows.max(1).into(), 0, 0),
                 )
                 .await?
+            }
+            Some(Command::Metrics(wanted)) => {
+                reporting.send_replace(wanted);
             }
             Some(Command::Close) | None => {
                 let _ = timeout(Duration::from_secs(2), channel.eof()).await;
@@ -954,6 +969,24 @@ mod tests {
                 .unwrap(),
             Trust::Known
         );
+    }
+
+    #[tokio::test]
+    async fn an_open_session_reports_metrics_over_its_own_login() {
+        let fixture = Fixture::new(false).await;
+        fixture.remember_server();
+        let mut session = fixture.start(password());
+        assert!(matches!(event(&mut session).await, Event::Connected));
+        session.commands.send(Command::Metrics(true)).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                event(&mut session).await,
+                Event::Metrics(Ok(metrics)) if metrics.cores == 2
+            ));
+        }
+        session.commands.send(Command::Close).await.unwrap();
+        assert!(matches!(event(&mut session).await, Event::Ended(Ok(()))));
+        assert_eq!(fixture.auth_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

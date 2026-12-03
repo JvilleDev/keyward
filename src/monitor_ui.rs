@@ -722,7 +722,7 @@ fn gauge(
         .child(track.children(fill))
 }
 
-fn level(fraction: f32) -> Tone {
+pub(crate) fn level(fraction: f32) -> Tone {
     if fraction >= 0.9 {
         Tone::Danger
     } else if fraction >= 0.7 {
@@ -732,7 +732,7 @@ fn level(fraction: f32) -> Tone {
     }
 }
 
-fn percent(fraction: f32) -> String {
+pub(crate) fn percent(fraction: f32) -> String {
     format!("{:.0} %", fraction * 100.)
 }
 
@@ -752,11 +752,11 @@ fn bytes(bytes: f64) -> String {
     }
 }
 
-fn size(kib: u64) -> String {
+pub(crate) fn size(kib: u64) -> String {
     bytes(kib as f64 * 1024.)
 }
 
-fn duration(seconds: u64) -> String {
+pub(crate) fn duration(seconds: u64) -> String {
     let (days, hours, minutes) = (seconds / 86_400, seconds / 3_600 % 24, seconds / 60 % 60);
     if days > 0 {
         format!("{days} d {hours} h")

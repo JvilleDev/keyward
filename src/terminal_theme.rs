@@ -3,6 +3,8 @@
 /// Settings keys in the local database.
 pub(crate) const THEME_SETTING: &str = "terminal_theme";
 pub(crate) const FONT_SIZE_SETTING: &str = "terminal_font_size";
+pub(crate) const NUMBERS_SETTING: &str = "terminal_line_numbers";
+pub(crate) const HEADER_SETTING: &str = "terminal_host_header";
 
 pub(crate) const FONT_SIZES: [u8; 7] = [11, 12, 13, 14, 15, 16, 18];
 pub(crate) const DEFAULT_FONT_SIZE: u8 = 13;
@@ -20,6 +22,11 @@ pub(crate) struct Theme {
     pub(crate) selection: u32,
     /// The 16 ANSI colors: normal, then bright.
     pub(crate) ansi: [u32; 16],
+    /// The margin with line numbers, its edge, its text and the cursor's number.
+    pub(crate) panel: u32,
+    pub(crate) rule: u32,
+    pub(crate) muted: u32,
+    pub(crate) marker: u32,
 }
 
 /// The first one is the default.
@@ -36,6 +43,10 @@ pub(crate) static THEMES: [Theme; 4] = [
             0x22252d, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
             0x5c6370, 0xff7a85, 0xb0db91, 0xffd68e, 0x80c7ff, 0xdf98f4, 0x70d4df, 0xffffff,
         ],
+        panel: 0x1b1e25,
+        rule: 0x2a2f3a,
+        muted: 0x858d9c,
+        marker: 0xffd68e,
     },
     Theme {
         id: "dia",
@@ -49,6 +60,10 @@ pub(crate) static THEMES: [Theme; 4] = [
             0x1b1f27, 0xb4232a, 0x1c7a52, 0x8a5300, 0x2a56c6, 0x8b3fa8, 0x0f7285, 0x6b7280,
             0x4f5664, 0xd0383f, 0x218a5e, 0xa56500, 0x3b6be0, 0xa34fc2, 0x12859b, 0x858c99,
         ],
+        panel: 0xf1f2f5,
+        rule: 0xdee2e8,
+        muted: 0x687080,
+        marker: 0xa56500,
     },
     Theme {
         id: "nord",
@@ -62,6 +77,10 @@ pub(crate) static THEMES: [Theme; 4] = [
             0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0,
             0x616e88, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
         ],
+        panel: 0x343b48,
+        rule: 0x434c5e,
+        muted: 0x949fb3,
+        marker: 0xebcb8b,
     },
     Theme {
         id: "gruvbox",
@@ -75,6 +94,10 @@ pub(crate) static THEMES: [Theme; 4] = [
             0x282828, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984,
             0x928374, 0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
         ],
+        panel: 0x302f2e,
+        rule: 0x3c3836,
+        muted: 0xa89984,
+        marker: 0xfabd2f,
     },
 ];
 
@@ -114,10 +137,66 @@ impl Theme {
     }
 }
 
+/// A choice among a few options, stored by id.
+pub(crate) trait Choice: Copy + PartialEq + 'static {
+    /// Each option with its stored id and its label. The first is the default.
+    const ALL: &'static [(Self, &'static str, &'static str)];
+
+    fn stored(id: Option<&str>) -> Self {
+        Self::ALL
+            .iter()
+            .find(|option| Some(option.1) == id)
+            .unwrap_or(&Self::ALL[0])
+            .0
+    }
+
+    fn id(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|option| option.0 == self)
+            .map_or("", |option| option.1)
+    }
+}
+
+/// The margin that numbers the lines of a terminal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Numbers {
+    Absolute,
+    /// Counted from the cursor's line.
+    Relative,
+    Hidden,
+}
+
+impl Choice for Numbers {
+    const ALL: &'static [(Self, &'static str, &'static str)] = &[
+        (Self::Absolute, "absolute", "Absolutos"),
+        (Self::Relative, "relative", "Relativos al cursor"),
+        (Self::Hidden, "hidden", "Ocultos"),
+    ];
+}
+
+/// How much of the host's state shows above its terminal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Header {
+    Strip,
+    Full,
+    Hidden,
+}
+
+impl Choice for Header {
+    const ALL: &'static [(Self, &'static str, &'static str)] = &[
+        (Self::Strip, "strip", "Franja"),
+        (Self::Full, "full", "Completa"),
+        (Self::Hidden, "hidden", "Oculta"),
+    ];
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Appearance {
     pub(crate) theme: &'static Theme,
     pub(crate) font_size: u8,
+    pub(crate) numbers: Numbers,
+    pub(crate) header: Header,
 }
 
 impl Default for Appearance {
@@ -125,6 +204,8 @@ impl Default for Appearance {
         Self {
             theme: &THEMES[0],
             font_size: DEFAULT_FONT_SIZE,
+            numbers: Numbers::stored(None),
+            header: Header::stored(None),
         }
     }
 }
@@ -147,6 +228,10 @@ mod tests {
         assert_eq!(font_size(Some("16")), 16);
         assert_eq!(font_size(Some("400")), DEFAULT_FONT_SIZE);
         assert_eq!(Appearance::default().line_height(), 20.);
+        assert_eq!(Numbers::stored(Some("relative")), Numbers::Relative);
+        assert_eq!(Numbers::stored(None), Numbers::Absolute);
+        assert_eq!(Header::stored(Some("otra")), Header::Strip);
+        assert_eq!(Header::Full.id(), "full");
     }
 
     #[test]

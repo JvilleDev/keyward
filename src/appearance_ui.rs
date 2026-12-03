@@ -6,10 +6,19 @@ use crate::{
     hosts::Host,
     menus::Action,
     terminal_theme::{
-        self, Appearance, FONT_SIZE_SETTING, FONT_SIZES, THEME_SETTING, THEMES, Theme,
+        self, Appearance, Choice, FONT_SIZE_SETTING, FONT_SIZES, HEADER_SETTING, Header,
+        NUMBERS_SETTING, Numbers, THEME_SETTING, THEMES, Theme,
     },
     workspace::{Change, Workspace},
 };
+
+/// One entry for each option, with the current one checked.
+fn choices<T: Choice>(current: T, action: fn(T) -> Action) -> Vec<Entry> {
+    T::ALL
+        .iter()
+        .map(|&(option, _, label)| Entry::action(label, action(option)).checked(current == option))
+        .collect()
+}
 
 impl Workspace {
     /// The default appearance, with the host's own theme if it has one.
@@ -52,6 +61,14 @@ impl Workspace {
             .collect();
         entries.push(Entry::submenu("Tema predeterminado", themes));
         entries.push(Entry::submenu("Tamaño de texto", sizes));
+        entries.push(Entry::submenu(
+            "Números de línea",
+            choices(self.appearance.numbers, Action::LineNumbers),
+        ));
+        entries.push(Entry::submenu(
+            "Cabecera del host",
+            choices(self.appearance.header, Action::HostHeader),
+        ));
         entries
     }
 
@@ -83,6 +100,18 @@ impl Workspace {
         self.appearance.font_size = size;
         self.restyle_terminals(cx);
         self.save_setting(FONT_SIZE_SETTING, size.to_string(), cx);
+    }
+
+    pub(crate) fn set_line_numbers(&mut self, numbers: Numbers, cx: &mut Context<Self>) {
+        self.appearance.numbers = numbers;
+        self.restyle_terminals(cx);
+        self.save_setting(NUMBERS_SETTING, numbers.id().to_owned(), cx);
+    }
+
+    pub(crate) fn set_header(&mut self, header: Header, cx: &mut Context<Self>) {
+        self.appearance.header = header;
+        self.restyle_terminals(cx);
+        self.save_setting(HEADER_SETTING, header.id().to_owned(), cx);
     }
 
     fn save_setting(&mut self, name: &'static str, value: String, cx: &mut Context<Self>) {

@@ -14,7 +14,10 @@ use crate::{
     identity_ui::IdentityEditor,
     monitor_ui::Monitor,
     session_ui::Sessions,
-    terminal_theme::{self, Appearance, FONT_SIZE_SETTING, THEME_SETTING},
+    terminal_theme::{
+        self, Appearance, Choice, FONT_SIZE_SETTING, HEADER_SETTING, Header, NUMBERS_SETTING,
+        Numbers, THEME_SETTING,
+    },
     text_field::{TextChanged, TextField},
     toast::Toast,
     vault::Vault,
@@ -173,6 +176,8 @@ impl Workspace {
         let appearance = Appearance {
             theme: terminal_theme::theme(setting(THEME_SETTING).as_deref()),
             font_size: terminal_theme::font_size(setting(FONT_SIZE_SETTING).as_deref()),
+            numbers: Numbers::stored(setting(NUMBERS_SETTING).as_deref()),
+            header: Header::stored(setting(HEADER_SETTING).as_deref()),
         };
         Self {
             appearance,

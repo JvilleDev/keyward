@@ -2,14 +2,14 @@
 use std::time::{Duration, Instant};
 
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::AbortHandle,
     time::{sleep, timeout},
 };
 
 use crate::{
     host_trust::TrustStore,
-    ssh::{self, Event, Failure, PROBE_LIMIT, Target},
+    ssh::{self, Connection, Event, Failure, PROBE_LIMIT, Target},
     system,
 };
 
@@ -314,35 +314,82 @@ async fn session(
             return stop("Monitor detenido.");
         }
     }
-    let mut previous = None;
+    let mut sampler = Sampler::default();
     loop {
-        let started = Instant::now();
-        let output = match connection.exec(COMMAND, OUTPUT_LIMIT).await {
-            Ok(output) => output,
-            Err(message) => {
-                return Failure {
-                    message,
-                    retry: true,
-                    reason: ssh::Reason::Network,
-                };
-            }
+        let metrics = match sampler.next(&connection).await {
+            Ok(metrics) => metrics,
+            Err(failure) => return failure,
         };
-        let Some(sample) = Sample::parse(&output) else {
-            return stop("Las métricas solo están disponibles en servidores Linux.");
-        };
-        let metrics = Box::new(sample.metrics(previous.as_ref()));
         let delivery = timeout(INTERVAL, updates.send(Update::Metrics(metrics))).await;
         if !matches!(delivery, Ok(Ok(()))) {
             return stop("Monitor detenido.");
         }
-        let interval = if previous.is_none() {
+    }
+}
+
+/// Reads one server again and again, comparing each reading with the last.
+#[derive(Default)]
+struct Sampler {
+    previous: Option<Sample>,
+    due: Option<Instant>,
+}
+
+impl Sampler {
+    /// Waits until the next reading is due and takes it.
+    async fn next(&mut self, connection: &Connection) -> Result<Box<Metrics>, Failure> {
+        if let Some(due) = self.due {
+            sleep(due.saturating_duration_since(Instant::now())).await;
+        }
+        let started = Instant::now();
+        let output = connection
+            .exec(COMMAND, OUTPUT_LIMIT)
+            .await
+            .map_err(|message| Failure {
+                message,
+                retry: true,
+                reason: ssh::Reason::Network,
+            })?;
+        let sample = Sample::parse(&output).ok_or_else(|| {
+            Failure::from("Las métricas solo están disponibles en servidores Linux.")
+        })?;
+        let metrics = Box::new(sample.metrics(self.previous.as_ref()));
+        let interval = if self.previous.is_none() {
             FIRST_INTERVAL
         } else {
             INTERVAL
         };
-        previous = Some(sample);
-        sleep(interval.saturating_sub(started.elapsed())).await;
+        self.previous = Some(sample);
+        self.due = Some(started + interval);
+        Ok(metrics)
     }
+}
+
+/// Reports on the server of an open session, over its own connection, while
+/// `wanted`. It never finishes: the session drops it when it ends.
+pub(crate) async fn follow(
+    connection: &Connection,
+    mut wanted: watch::Receiver<bool>,
+    events: mpsc::Sender<Event>,
+) {
+    let mut sampler = Sampler::default();
+    loop {
+        if !*wanted.borrow() {
+            sampler = Sampler::default();
+            if wanted.wait_for(|&wanted| wanted).await.is_err() {
+                break;
+            }
+        }
+        let reading = sampler.next(connection).await;
+        let retry = reading.as_ref().err().map(|failure| failure.retry);
+        let reading = reading.map_err(|failure| failure.message);
+        if events.send(Event::Metrics(reading)).await.is_err() || retry == Some(false) {
+            break;
+        }
+        if retry.is_some() {
+            sleep(RETRY).await;
+        }
+    }
+    std::future::pending().await
 }
 
 #[cfg(test)]

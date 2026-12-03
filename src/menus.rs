@@ -4,7 +4,7 @@ use gpui::{ClipboardItem, Context, Pixels, Point, Window};
 use crate::{
     context_menu::Entry,
     hosts::Host,
-    terminal_theme::Theme,
+    terminal_theme::{Header, Numbers, Theme},
     workspace::{Change, View, Workspace},
 };
 
@@ -38,6 +38,8 @@ pub(crate) enum Action {
     HostTheme(i64, Option<&'static str>),
     DefaultTheme(&'static Theme),
     FontSize(u8),
+    LineNumbers(Numbers),
+    HostHeader(Header),
 }
 
 /// One argument as it must be typed into a shell.
@@ -290,6 +292,14 @@ impl Workspace {
             }
             Action::FontSize(size) => {
                 self.set_font_size(size, cx);
+                self.focus_active_session(window, cx);
+            }
+            Action::LineNumbers(numbers) => {
+                self.set_line_numbers(numbers, cx);
+                self.focus_active_session(window, cx);
+            }
+            Action::HostHeader(header) => {
+                self.set_header(header, cx);
                 self.focus_active_session(window, cx);
             }
         }

@@ -5,8 +5,9 @@ use std::{
 };
 
 use crate::{
+    line_count::{HISTORY, LineCounter, Position, wraps},
     ssh::{Command, INITIAL_COLS, INITIAL_ROWS},
-    terminal_theme::{Appearance, Theme},
+    terminal_theme::{Appearance, Numbers, Theme},
 };
 use alacritty_terminal::{
     Term,
@@ -22,9 +23,26 @@ use gpui::{
     Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, Window, actions, div, fill, point, prelude::*,
-    px, relative, rgb, size,
+    px, relative, rgb, rgba, size,
 };
 use tokio::sync::mpsc::Sender;
+
+/// Space around the text, and the digits the line number margin fits. The margin
+/// keeps its width so the remote program is never resized as numbers grow.
+const PAD_X: f32 = 12.;
+const PAD_Y: f32 = 8.;
+const GUTTER_CELLS: f32 = 7.;
+const GUTTER_PAD: f32 = 10.;
+
+/// What the session bar says about a terminal.
+pub(crate) struct Status {
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    /// None while a full screen program such as vim owns the terminal.
+    pub(crate) position: Option<Position>,
+    /// Lines touched by the selection.
+    pub(crate) selected: Option<usize>,
+}
 
 actions!(
     keyward_terminal,
@@ -107,6 +125,9 @@ pub(crate) struct Terminal {
     scroll_remainder: f32,
     appearance: Appearance,
     events: TerminalEvents,
+    lines: LineCounter,
+    /// Line breaks received, to tell how fast output arrives.
+    received: u64,
 }
 
 /// The cell under a pointer position, clamped to the viewport.
@@ -157,9 +178,13 @@ impl Terminal {
             rows: INITIAL_ROWS as usize,
         };
         let events = TerminalEvents::new(commands.clone(), appearance.theme);
+        let config = Config {
+            scrolling_history: HISTORY,
+            ..Config::default()
+        };
         Self {
             focus: cx.focus_handle(),
-            term: Term::new(Config::default(), &size, events.clone()),
+            term: Term::new(config, &size, events.clone()),
             parser: Processor::new(),
             commands,
             size,
@@ -170,7 +195,25 @@ impl Terminal {
             scroll_remainder: 0.,
             appearance,
             events,
+            lines: LineCounter::new(HISTORY),
+            received: 0,
         }
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        let full_screen = self.term.mode().contains(TermMode::ALT_SCREEN);
+        Status {
+            cols: self.size.cols,
+            rows: self.size.rows,
+            position: (!full_screen).then(|| self.lines.position(&self.term)),
+            selected: (!full_screen)
+                .then(|| self.lines.selected(&self.term))
+                .flatten(),
+        }
+    }
+
+    pub(crate) fn received_lines(&self) -> u64 {
+        self.received
     }
 
     pub(crate) fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
@@ -185,7 +228,8 @@ impl Terminal {
     }
 
     pub(crate) fn feed(&mut self, data: &[u8], cx: &mut Context<Self>) {
-        self.parser.advance(&mut self.term, data);
+        self.received += data.iter().filter(|&&byte| byte == b'\n').count() as u64;
+        self.lines.advance(&mut self.parser, &mut self.term, data);
         cx.notify();
     }
 
@@ -219,6 +263,7 @@ impl Terminal {
         self.term.selection = None;
         self.term.scroll_display(Scroll::Bottom);
         self.term.grid_mut().clear_history();
+        self.lines.reset();
         cx.notify();
     }
 
@@ -429,8 +474,6 @@ impl Render for Terminal {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .px_3()
-            .py_2()
             .overflow_hidden()
             .bg(rgb(appearance.theme.background))
             .text_color(rgb(appearance.theme.foreground))
@@ -493,6 +536,83 @@ struct TerminalPaint {
     cursor: Option<(usize, usize)>,
     cell_width: Pixels,
     appearance: Appearance,
+    /// Where the cells are drawn, inside the padding and past the margin.
+    grid: Bounds<Pixels>,
+    gutter: Option<Gutter>,
+    /// Top and height of the position in the history, as shares of the height.
+    thumb: Option<(f32, f32)>,
+}
+
+/// The margin with line numbers.
+struct Gutter {
+    width: Pixels,
+    labels: Vec<GutterLabel>,
+}
+
+struct GutterLabel {
+    text: ShapedLine,
+    row: usize,
+    /// Background of a row that holds the cursor or the selection.
+    highlight: Option<u32>,
+}
+
+impl TerminalElement {
+    /// The numbers beside the visible rows. Empty while a full screen program
+    /// runs, so the margin does not resize it.
+    fn gutter(terminal: &Terminal, width: Pixels, normal: &TextRun, window: &mut Window) -> Gutter {
+        let term = &terminal.term;
+        let theme = terminal.appearance.theme;
+        let mut labels = Vec::new();
+        if !term.mode().contains(TermMode::ALT_SCREEN) {
+            let offset = term.grid().display_offset() as i32;
+            let cursor = term.grid().cursor.point.line;
+            let current = terminal.lines.number(term, cursor);
+            let selected = term.selection.as_ref().and_then(|s| s.to_range(term));
+            let numbers = terminal
+                .lines
+                .labels(term, Line(-offset), terminal.size.rows);
+            for (row, number) in numbers.into_iter().enumerate() {
+                let line = Line(row as i32 - offset);
+                let at_cursor = line == cursor;
+                let in_selection = selected
+                    .is_some_and(|range| (range.start.line..=range.end.line).contains(&line));
+                let label = match number {
+                    Some(number) if terminal.appearance.numbers == Numbers::Relative => {
+                        if number == current {
+                            number.to_string()
+                        } else {
+                            number.abs_diff(current).to_string()
+                        }
+                    }
+                    Some(number) => number.to_string(),
+                    // A wrapped line goes on; rows below the output stay blank.
+                    None if line > term.topmost_line() && wraps(term, line - 1) => "↳".into(),
+                    None => continue,
+                };
+                let (color, highlight) = if at_cursor {
+                    (theme.marker, Some(theme.rule))
+                } else if in_selection {
+                    (theme.foreground, Some(theme.selection))
+                } else {
+                    (theme.muted, None)
+                };
+                let run = TextRun {
+                    len: label.len(),
+                    color: rgb(color).into(),
+                    ..normal.clone()
+                };
+                let size = px(f32::from(terminal.appearance.font_size) - 1.);
+                labels.push(GutterLabel {
+                    text: window
+                        .text_system()
+                        .shape_line(label.into(), size, &[run], None),
+                    row,
+                    highlight,
+                });
+            }
+        }
+        Gutter { width, labels }
+    }
 }
 
 impl IntoElement for TerminalElement {
@@ -547,12 +667,24 @@ impl Element for TerminalElement {
         };
         let cell_width = window
             .text_system()
-            .shape_line("M".into(), font_size, &[normal], None)
+            .shape_line("M".into(), font_size, std::slice::from_ref(&normal), None)
             .width;
-        let cols = ((bounds.size.width / cell_width).floor() as usize).clamp(2, 1000);
-        let rows = ((bounds.size.height / line_height).floor() as usize).clamp(1, 500);
-        self.terminal.update(cx, |terminal, _| {
-            terminal.bounds = Some(bounds);
+        let gutter_width = if appearance.numbers == Numbers::Hidden {
+            px(0.)
+        } else {
+            cell_width * GUTTER_CELLS
+        };
+        let grid = Bounds::new(
+            bounds.origin + point(gutter_width + px(PAD_X), px(PAD_Y)),
+            size(
+                (bounds.size.width - gutter_width - px(PAD_X * 2.)).max(px(0.)),
+                (bounds.size.height - px(PAD_Y * 2.)).max(px(0.)),
+            ),
+        );
+        let cols = ((grid.size.width / cell_width).floor() as usize).clamp(2, 1000);
+        let rows = ((grid.size.height / line_height).floor() as usize).clamp(1, 500);
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.bounds = Some(grid);
             terminal.cell_width = cell_width;
             if terminal.size.cols != cols || terminal.size.rows != rows {
                 terminal.size = TerminalSize { cols, rows };
@@ -561,7 +693,19 @@ impl Element for TerminalElement {
                     cols: cols as u16,
                     rows: rows as u16,
                 });
+                // The session bar shows the size; it was drawn before this.
+                let resized = cx.entity();
+                cx.defer(move |cx| resized.update(cx, |_, cx| cx.notify()));
             }
+        });
+        let terminal = self.terminal.read(cx);
+        let gutter =
+            (gutter_width > px(0.)).then(|| Self::gutter(terminal, gutter_width, &normal, window));
+        let history = terminal.term.grid().history_size();
+        let thumb = (history > 0).then(|| {
+            let total = (history + rows) as f32;
+            let above = history - terminal.term.grid().display_offset();
+            (above as f32 / total, rows as f32 / total)
         });
         let terminal = self.terminal.read(cx);
         let content = terminal.term.renderable_content();
@@ -670,6 +814,9 @@ impl Element for TerminalElement {
             cursor,
             cell_width,
             appearance,
+            grid,
+            gutter,
+            thumb,
         }
     }
     fn paint(
@@ -705,9 +852,51 @@ impl Element for TerminalElement {
         );
         let theme = state.appearance.theme;
         let height = state.appearance.line_height();
+        let grid = state.grid;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(gutter) = &state.gutter {
+                window.paint_quad(fill(
+                    Bounds::new(bounds.origin, size(gutter.width, bounds.size.height)),
+                    rgb(theme.panel),
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        bounds.origin + point(gutter.width - px(1.), px(0.)),
+                        size(px(1.), bounds.size.height),
+                    ),
+                    rgb(theme.rule),
+                ));
+                for label in &gutter.labels {
+                    let top = grid.origin.y + px(height * label.row as f32);
+                    if let Some(highlight) = label.highlight {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.origin.x, top),
+                                size(gutter.width - px(1.), px(height)),
+                            ),
+                            rgb(highlight),
+                        ));
+                    }
+                    let x = bounds.origin.x + gutter.width - px(GUTTER_PAD) - label.text.width;
+                    let _ = label.text.paint(point(x, top), px(height), window, cx);
+                }
+            }
+            if let Some((top, share)) = state.thumb {
+                let length = (bounds.size.height * share).max(px(24.));
+                let top = (bounds.size.height * top).min(bounds.size.height - length);
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(bounds.right() - px(7.), bounds.origin.y + top),
+                            size(px(4.), length),
+                        ),
+                        rgba((theme.muted << 8) | 0x80),
+                    )
+                    .corner_radii(px(2.)),
+                );
+            }
             for run in &state.runs {
-                let origin = bounds.origin
+                let origin = grid.origin
                     + point(
                         state.cell_width * run.column as f32,
                         px(height * run.row as f32),
@@ -723,7 +912,7 @@ impl Element for TerminalElement {
             }
             if let Some((col, row)) = state.cursor {
                 let origin =
-                    bounds.origin + point(state.cell_width * col as f32, px(height * row as f32));
+                    grid.origin + point(state.cell_width * col as f32, px(height * row as f32));
                 window.paint_quad(fill(
                     Bounds::new(origin, size(px(2.), px(height))),
                     rgb(if focus.is_focused(window) {
