@@ -1,7 +1,7 @@
 use std::{fs, io::Read, path::Path};
 
 use russh::keys;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// A user and the one credential it logs in with. Hosts only connect through these.
 #[derive(Clone)]
@@ -60,6 +60,7 @@ pub(crate) fn read_private_key(path: &Path) -> Result<Zeroizing<String>, String>
 #[cfg(target_os = "macos")]
 pub(crate) fn import_keychain_password(account: &str) -> Result<Zeroizing<String>, String> {
     use security_framework::passwords::{PasswordOptions, generic_password};
+    use zeroize::Zeroize;
 
     let password = generic_password(PasswordOptions::new_generic_password(
         "com.keyward.ssh.identity",

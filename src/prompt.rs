@@ -14,11 +14,10 @@ pub(crate) fn command(style: bool, blocks: bool) -> String {
     format!("exec sh -c '{}'", script.replace('\'', r"'\''"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn the_script_survives_quoting_through_the_user_shell() {
         let home = tempfile::tempdir().unwrap();

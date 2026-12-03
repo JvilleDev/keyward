@@ -242,6 +242,7 @@ fn with_native_window(window: &Window, callback: impl FnOnce(&objc2_app_kit::NSW
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 pub(crate) fn hide_standard_buttons(window: &Window) {
     #[cfg(target_os = "macos")]
     with_native_window(window, |native_window| {
