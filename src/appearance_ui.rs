@@ -6,8 +6,8 @@ use crate::{
     hosts::Host,
     menus::Action,
     terminal_theme::{
-        self, Appearance, Choice, FONT_SIZE_SETTING, FONT_SIZES, HEADER_SETTING, Header,
-        NUMBERS_SETTING, Numbers, THEME_SETTING, THEMES, Theme,
+        self, Appearance, Choice, FONT_SIZE_SETTING, FONT_SIZES, GROUPING_SETTING, Grouping,
+        HEADER_SETTING, Header, NUMBERS_SETTING, Numbers, THEME_SETTING, THEMES, Theme,
     },
     workspace::{Change, Workspace},
 };
@@ -69,6 +69,10 @@ impl Workspace {
             "Cabecera del host",
             choices(self.appearance.header, Action::HostHeader),
         ));
+        entries.push(Entry::submenu(
+            "Bloques de comandos",
+            choices(self.appearance.grouping, Action::Grouping),
+        ));
         entries
     }
 
@@ -112,6 +116,12 @@ impl Workspace {
         self.appearance.header = header;
         self.restyle_terminals(cx);
         self.save_setting(HEADER_SETTING, header.id().to_owned(), cx);
+    }
+
+    pub(crate) fn set_grouping(&mut self, grouping: Grouping, cx: &mut Context<Self>) {
+        self.appearance.grouping = grouping;
+        self.restyle_terminals(cx);
+        self.save_setting(GROUPING_SETTING, grouping.id().to_owned(), cx);
     }
 
     fn save_setting(&mut self, name: &'static str, value: String, cx: &mut Context<Self>) {

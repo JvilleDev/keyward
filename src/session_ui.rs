@@ -22,7 +22,7 @@ use crate::{
     motion::{Activate, MotionFrame, Palette, Rise},
     ssh::{self, Auth, Event, Failure, Reason, Secret, Target},
     terminal::{self, Terminal},
-    terminal_theme::Header,
+    terminal_theme::{Grouping, Header},
     text_field::TextField,
     theme::*,
     widgets::*,
@@ -264,6 +264,9 @@ impl Workspace {
             auth,
             detect_system: host.os.is_none(),
             unified_prompt: host.unified_prompt,
+            // Marking commands needs `sh`, so only for systems known to have it.
+            command_marks: self.appearance.grouping == Grouping::On
+                && host.os.as_deref().is_some_and(|os| os != "windows"),
         };
         Ok(Login { host, target })
     }
@@ -288,6 +291,22 @@ impl Workspace {
         let mut entries = Vec::new();
         if !on_tab {
             let terminal = tab.terminal.read(cx);
+            if let Some(block) = terminal.block_at(at) {
+                let fold = if block.folded {
+                    "Desplegar salida"
+                } else {
+                    "Plegar salida"
+                };
+                let output = block.output.clone().unwrap_or_default();
+                entries.extend([
+                    Entry::action("Copiar comando", Action::CopyText(block.command)),
+                    Entry::action("Copiar salida", Action::CopyText(output))
+                        .enabled(block.output.is_some()),
+                    Entry::action(fold, Action::ToggleBlock(id, block.id))
+                        .enabled(block.output.is_some()),
+                    Entry::Separator,
+                ]);
+            }
             let connected = matches!(tab.status, SessionStatus::Connected);
             let clipboard = cx
                 .read_from_clipboard()
@@ -376,6 +395,18 @@ impl Workspace {
         self.with_terminal(id, window, cx, Terminal::clear_history);
     }
 
+    pub(crate) fn toggle_session_block(
+        &mut self,
+        id: u64,
+        block: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_terminal(id, window, cx, |terminal, cx| {
+            terminal.toggle_block(block, cx)
+        });
+    }
+
     /// Applies the current appearance to every open terminal.
     pub(crate) fn restyle_terminals(&mut self, cx: &mut Context<Self>) {
         for tab in &self.ssh.tabs {
@@ -406,15 +437,18 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let connected = workspace.update(cx, |this, cx| {
-                    let shown = this.view == View::Sessions
-                        && this.ssh.active == Some(id)
-                        && this.appearance.header != Header::Hidden;
+                    let active = this.view == View::Sessions && this.ssh.active == Some(id);
+                    let shown = active && this.appearance.header != Header::Hidden;
                     let Some(tab) = this.ssh.tabs.iter_mut().find(|tab| tab.id == id) else {
                         return false;
                     };
                     let received = tab.terminal.read(cx).received_lines();
                     if tab.vitals.tick(received) && shown {
                         cx.notify();
+                    }
+                    // A running command shows for how long.
+                    if active && tab.terminal.read(cx).timing() {
+                        tab.terminal.update(cx, |_, cx| cx.notify());
                     }
                     matches!(tab.status, SessionStatus::Connected)
                 });
@@ -708,6 +742,7 @@ impl Workspace {
                 return;
             }
             Event::Ended(result) => {
+                tab.terminal.update(cx, |terminal, cx| terminal.finish(cx));
                 tab.status = SessionStatus::Ended(result);
                 if focused && tab.terminal.read(cx).focus_handle(cx).is_focused(window) {
                     self.focus.focus(window);
@@ -1111,7 +1146,60 @@ impl Workspace {
                 return bar;
             }
             let host = tab.host.id;
-            return counter(bar.child(div().flex_1()), tab.terminal.read(cx).status()).child(
+            let mut shown = tab.terminal.read(cx).status();
+            let commands = shown.commands.take();
+            bar = bar.child(div().flex_1());
+            if let Some(commands) = commands {
+                let failed = (commands.failed > 0).then(|| {
+                    text(format!("{} con error", commands.failed))
+                        .flex_shrink_0()
+                        .text_color(rgb(DANGER))
+                });
+                let (errors, fold) = (
+                    if commands.errors_only {
+                        "Ver todos"
+                    } else {
+                        "Solo errores"
+                    },
+                    if commands.all_folded {
+                        "Desplegar todo"
+                    } else {
+                        "Plegar todo"
+                    },
+                );
+                let (filtered, folded) = (tab.terminal.clone(), tab.terminal.clone());
+                bar = bar
+                    .child(
+                        text(counted(commands.count, "comando", "comandos"))
+                            .flex_shrink_0()
+                            .whitespace_nowrap(),
+                    )
+                    .children(failed)
+                    .when(commands.failed > 0 || commands.errors_only, |bar| {
+                        bar.child(
+                            button("ssh-errors-only", errors, Kind::Ghost)
+                                .small()
+                                .on(CHROME)
+                                .run(motion, window, cx, move |_, _, cx| {
+                                    filtered.update(cx, |t, cx| t.toggle_errors_only(cx));
+                                    cx.notify();
+                                })
+                                .h(px(22.)),
+                        )
+                    })
+                    .child(
+                        button("ssh-fold-all", fold, Kind::Ghost)
+                            .small()
+                            .on(CHROME)
+                            .run(motion, window, cx, move |_, _, cx| {
+                                folded.update(cx, |t, cx| t.toggle_all_blocks(cx));
+                                cx.notify();
+                            })
+                            .h(px(22.)),
+                    )
+                    .child(separator());
+            }
+            return counter(bar, shown).child(
                 button("ssh-appearance", "Apariencia", Kind::Ghost)
                     .small()
                     .on(CHROME)

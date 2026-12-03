@@ -60,6 +60,8 @@ pub(crate) struct Target {
     pub(crate) detect_system: bool,
     /// Start the shell with Keyward's prompt; see `prompt`.
     pub(crate) unified_prompt: bool,
+    /// Have the shell mark each command, to group its output; see `prompt`.
+    pub(crate) command_marks: bool,
 }
 
 pub(crate) enum Command {
@@ -562,7 +564,7 @@ async fn setup(
     trust: TrustStore,
     events: &mpsc::Sender<Event>,
 ) -> Result<(Connection, Channel<client::Msg>), Failure> {
-    let unified_prompt = target.unified_prompt;
+    let (style, marks) = (target.unified_prompt, target.command_marks);
     let connection = connect(target, trust, events).await?;
     let handle = connection.0.as_ref().expect("connection owns its handle");
     let mut channel = timed(
@@ -584,10 +586,10 @@ async fn setup(
     )
     .await?;
     confirmation(&mut channel, events, "la terminal remota").await?;
-    if unified_prompt {
+    if style || marks {
         timed(
             "No se pudo iniciar el shell remoto",
-            channel.exec(true, prompt::command()),
+            channel.exec(true, prompt::command(style, marks)),
         )
         .await?;
     } else {
@@ -763,6 +765,7 @@ mod tests {
                 auth,
                 detect_system: false,
                 unified_prompt: false,
+                command_marks: false,
             }
         }
         fn start(&self, auth: Auth) -> Session {
@@ -852,7 +855,10 @@ mod tests {
             command: &[u8],
             session: &mut server::Session,
         ) -> Result<(), Self::Error> {
-            if command == prompt::command().as_bytes() {
+            if [(true, false), (false, true)]
+                .iter()
+                .any(|&(style, marks)| command == prompt::command(style, marks).as_bytes())
+            {
                 session.channel_success(channel)?;
                 session.data(channel, b"listo".to_vec())?;
                 return Ok(());
@@ -916,16 +922,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_unified_prompt_starts_the_shell_with_a_command() {
-        let fixture = Fixture::new(false).await;
-        fixture.remember_server();
-        let target = Target {
-            unified_prompt: true,
-            ..fixture.target(password())
-        };
-        let mut session = start(target, fixture.trust()).unwrap();
-        assert!(matches!(event(&mut session).await, Event::Connected));
-        assert!(matches!(event(&mut session).await, Event::Data(data) if data == b"listo"));
+    async fn the_prompt_and_command_marks_start_the_shell_with_a_command() {
+        for (unified_prompt, command_marks) in [(true, false), (false, true)] {
+            // The test server takes a single connection.
+            let fixture = Fixture::new(false).await;
+            fixture.remember_server();
+            let target = Target {
+                unified_prompt,
+                command_marks,
+                ..fixture.target(password())
+            };
+            let mut session = start(target, fixture.trust()).unwrap();
+            assert!(matches!(event(&mut session).await, Event::Connected));
+            assert!(matches!(event(&mut session).await, Event::Data(data) if data == b"listo"));
+        }
     }
 
     #[tokio::test]

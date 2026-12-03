@@ -4,7 +4,7 @@ use gpui::{ClipboardItem, Context, Pixels, Point, Window};
 use crate::{
     context_menu::Entry,
     hosts::Host,
-    terminal_theme::{Header, Numbers, Theme},
+    terminal_theme::{Grouping, Header, Numbers, Theme},
     workspace::{Change, View, Workspace},
 };
 
@@ -40,6 +40,9 @@ pub(crate) enum Action {
     FontSize(u8),
     LineNumbers(Numbers),
     HostHeader(Header),
+    Grouping(Grouping),
+    /// Folds or unfolds a block of a session.
+    ToggleBlock(u64, u64),
 }
 
 /// One argument as it must be typed into a shell.
@@ -302,6 +305,11 @@ impl Workspace {
                 self.set_header(header, cx);
                 self.focus_active_session(window, cx);
             }
+            Action::Grouping(grouping) => {
+                self.set_grouping(grouping, cx);
+                self.focus_active_session(window, cx);
+            }
+            Action::ToggleBlock(id, block) => self.toggle_session_block(id, block, window, cx),
         }
     }
 

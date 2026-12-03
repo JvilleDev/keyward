@@ -5,6 +5,7 @@ pub(crate) const THEME_SETTING: &str = "terminal_theme";
 pub(crate) const FONT_SIZE_SETTING: &str = "terminal_font_size";
 pub(crate) const NUMBERS_SETTING: &str = "terminal_line_numbers";
 pub(crate) const HEADER_SETTING: &str = "terminal_host_header";
+pub(crate) const GROUPING_SETTING: &str = "terminal_command_blocks";
 
 pub(crate) const FONT_SIZES: [u8; 7] = [11, 12, 13, 14, 15, 16, 18];
 pub(crate) const DEFAULT_FONT_SIZE: u8 = 13;
@@ -191,12 +192,27 @@ impl Choice for Header {
     ];
 }
 
+/// Whether output is grouped under the command that produced it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Grouping {
+    On,
+    Off,
+}
+
+impl Choice for Grouping {
+    const ALL: &'static [(Self, &'static str, &'static str)] = &[
+        (Self::On, "on", "Activados"),
+        (Self::Off, "off", "Desactivados"),
+    ];
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Appearance {
     pub(crate) theme: &'static Theme,
     pub(crate) font_size: u8,
     pub(crate) numbers: Numbers,
     pub(crate) header: Header,
+    pub(crate) grouping: Grouping,
 }
 
 impl Default for Appearance {
@@ -206,6 +222,7 @@ impl Default for Appearance {
             font_size: DEFAULT_FONT_SIZE,
             numbers: Numbers::stored(None),
             header: Header::stored(None),
+            grouping: Grouping::stored(None),
         }
     }
 }

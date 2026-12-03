@@ -15,8 +15,8 @@ use crate::{
     monitor_ui::Monitor,
     session_ui::Sessions,
     terminal_theme::{
-        self, Appearance, Choice, FONT_SIZE_SETTING, HEADER_SETTING, Header, NUMBERS_SETTING,
-        Numbers, THEME_SETTING,
+        self, Appearance, Choice, FONT_SIZE_SETTING, GROUPING_SETTING, Grouping, HEADER_SETTING,
+        Header, NUMBERS_SETTING, Numbers, THEME_SETTING,
     },
     text_field::{TextChanged, TextField},
     toast::Toast,
@@ -178,6 +178,7 @@ impl Workspace {
             font_size: terminal_theme::font_size(setting(FONT_SIZE_SETTING).as_deref()),
             numbers: Numbers::stored(setting(NUMBERS_SETTING).as_deref()),
             header: Header::stored(setting(HEADER_SETTING).as_deref()),
+            grouping: Grouping::stored(setting(GROUPING_SETTING).as_deref()),
         };
         Self {
             appearance,

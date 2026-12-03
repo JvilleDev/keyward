@@ -1,4 +1,5 @@
 mod appearance_ui;
+mod blocks;
 mod branding;
 mod context_menu;
 mod group_ui;

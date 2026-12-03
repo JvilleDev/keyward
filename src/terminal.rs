@@ -2,12 +2,14 @@
 use std::{
     ops::Range,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use crate::{
+    blocks::{self, Block, Blocks, Row},
     line_count::{HISTORY, LineCounter, Position, wraps},
     ssh::{Command, INITIAL_COLS, INITIAL_ROWS},
-    terminal_theme::{Appearance, Numbers, Theme},
+    terminal_theme::{Appearance, Grouping, Numbers, Theme},
 };
 use alacritty_terminal::{
     Term,
@@ -42,11 +44,46 @@ pub(crate) struct Status {
     pub(crate) position: Option<Position>,
     /// Lines touched by the selection.
     pub(crate) selected: Option<usize>,
+    /// None until a shell has marked a command.
+    pub(crate) commands: Option<Commands>,
+}
+
+/// The commands grouped so far and how they are shown.
+pub(crate) struct Commands {
+    pub(crate) count: usize,
+    pub(crate) failed: usize,
+    pub(crate) errors_only: bool,
+    pub(crate) all_folded: bool,
+}
+
+/// What a right click on a block can act on.
+pub(crate) struct BlockTarget {
+    pub(crate) id: u64,
+    pub(crate) command: String,
+    pub(crate) output: Option<String>,
+    pub(crate) folded: bool,
+}
+
+/// Something clickable drawn over the text.
+#[derive(Clone, Copy)]
+enum Hit {
+    Fold(u64),
+    CopyOutput(u64),
+    Reveal(u64),
 }
 
 actions!(
     keyward_terminal,
-    [Copy, Paste, SelectAll, Tab, ReverseTab, Escape]
+    [
+        Copy,
+        Paste,
+        SelectAll,
+        Tab,
+        ReverseTab,
+        Escape,
+        PreviousCommand,
+        NextCommand
+    ]
 );
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -58,6 +95,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", Tab, context),
         KeyBinding::new("shift-tab", ReverseTab, context),
         KeyBinding::new("escape", Escape, context),
+        KeyBinding::new("cmd-up", PreviousCommand, context),
+        KeyBinding::new("cmd-down", NextCommand, context),
     ]);
 }
 
@@ -128,6 +167,12 @@ pub(crate) struct Terminal {
     lines: LineCounter,
     /// Line breaks received, to tell how fast output arrives.
     received: u64,
+    blocks: Blocks,
+    /// The rows last drawn and what could be clicked on them.
+    rows: Vec<Row>,
+    hits: Vec<(Bounds<Pixels>, Hit)>,
+    /// The block whose output was just copied.
+    copied: Option<u64>,
 }
 
 /// The cell under a pointer position, clamped to the viewport.
@@ -197,7 +242,23 @@ impl Terminal {
             events,
             lines: LineCounter::new(HISTORY),
             received: 0,
+            blocks: Blocks::default(),
+            rows: Vec::new(),
+            hits: Vec::new(),
+            copied: None,
         }
+    }
+
+    /// Whether blocks are drawn: there are some and the screen is the shell's.
+    fn grouped(&self) -> bool {
+        self.appearance.grouping == Grouping::On
+            && !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && !self.blocks.list().is_empty()
+    }
+
+    /// Whether a command in view is still running, so its time keeps changing.
+    pub(crate) fn timing(&self) -> bool {
+        self.grouped() && self.blocks.list().last().is_some_and(Block::running)
     }
 
     pub(crate) fn status(&self) -> Status {
@@ -209,7 +270,114 @@ impl Terminal {
             selected: (!full_screen)
                 .then(|| self.lines.selected(&self.term))
                 .flatten(),
+            commands: self.grouped().then(|| Commands {
+                count: self.blocks.list().len(),
+                failed: self.blocks.failures(),
+                errors_only: self.blocks.errors_only,
+                all_folded: self.blocks.all_folded(),
+            }),
         }
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        let (grouped, blocks) = (self.grouped(), &self.blocks);
+        if grouped {
+            blocks::scroll(&mut self.term, &self.lines, delta, |n| blocks.hidden(n));
+        } else {
+            self.term.scroll_display(Scroll::Delta(delta));
+        }
+    }
+
+    fn reveal(&mut self, line: usize, cx: &mut Context<Self>) {
+        let blocks = &self.blocks;
+        blocks::reveal(&mut self.term, &self.lines, line, |n| blocks.hidden(n));
+        cx.notify();
+    }
+
+    /// Moves the view to the command before or after the one at its top.
+    fn jump(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(top) = self.rows.first().map(|row| row.number) else {
+            return;
+        };
+        if !self.grouped() {
+            return;
+        }
+        let shown = |block: &&Block| !self.blocks.hidden(block.prompt);
+        let mut list = self.blocks.list().iter();
+        let found = if forward {
+            list.filter(shown).find(|block| block.prompt > top)
+        } else {
+            list.rfind(|block| block.prompt < top && shown(block))
+        };
+        match found.map(|block| block.prompt) {
+            Some(line) => self.reveal(line, cx),
+            None if forward => {
+                self.term.scroll_display(Scroll::Bottom);
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn toggle_block(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.blocks.toggle(id);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_all_blocks(&mut self, cx: &mut Context<Self>) {
+        self.blocks.fold_all(!self.blocks.all_folded());
+        self.term.scroll_display(Scroll::Bottom);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_errors_only(&mut self, cx: &mut Context<Self>) {
+        self.blocks.errors_only = !self.blocks.errors_only;
+        self.term.scroll_display(Scroll::Bottom);
+        cx.notify();
+    }
+
+    fn copy_output(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(output) = self.blocks.output(id, &self.term, &self.lines) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(output));
+        self.copied = Some(id);
+        cx.notify();
+        cx.spawn(async move |terminal, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = terminal.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The block drawn under a point of the window.
+    pub(crate) fn block_at(&self, position: Point<Pixels>) -> Option<BlockTarget> {
+        let bounds = self.bounds?;
+        if !self.grouped() || position.y < bounds.top() {
+            return None;
+        }
+        let row = f32::from(position.y - bounds.top()) / self.appearance.line_height();
+        let block = self.blocks.at(self.rows.get(row as usize)?.number)?;
+        Some(BlockTarget {
+            id: block.id,
+            command: block.command.clone(),
+            output: self
+                .blocks
+                .output(block.id, &self.term, &self.lines)
+                .filter(|output| !output.is_empty()),
+            folded: block.folded,
+        })
+    }
+
+    /// Nothing else will arrive, so a running command stops counting.
+    pub(crate) fn finish(&mut self, cx: &mut Context<Self>) {
+        self.blocks.interrupt(&self.term, &self.lines);
+        cx.notify();
     }
 
     pub(crate) fn received_lines(&self) -> u64 {
@@ -229,7 +397,8 @@ impl Terminal {
 
     pub(crate) fn feed(&mut self, data: &[u8], cx: &mut Context<Self>) {
         self.received += data.iter().filter(|&&byte| byte == b'\n').count() as u64;
-        self.lines.advance(&mut self.parser, &mut self.term, data);
+        self.blocks
+            .feed(&mut self.parser, &mut self.term, &mut self.lines, data);
         cx.notify();
     }
 
@@ -262,19 +431,26 @@ impl Terminal {
     pub(crate) fn clear_history(&mut self, cx: &mut Context<Self>) {
         self.term.selection = None;
         self.term.scroll_display(Scroll::Bottom);
+        // The screen stays, so its commands move up by what is forgotten.
+        let removed = self.lines.number(&self.term, Line(0)) - 1;
         self.term.grid_mut().clear_history();
         self.lines.reset();
+        self.blocks.shift(removed, &self.lines);
         cx.notify();
     }
 
     fn pointer_cell(&self, position: Point<Pixels>) -> Option<(GridPoint, Side)> {
-        Some(cell_at(
+        let (mut point, side) = cell_at(
             position,
             self.bounds?.origin,
             size(self.cell_width, px(self.appearance.line_height())),
             self.size,
-            self.term.grid().display_offset(),
-        ))
+            0,
+        );
+        // Folded output means the rows drawn need not be consecutive.
+        let row = self.rows.get(point.line.0 as usize).or(self.rows.last())?;
+        point.line = row.line;
+        Some((point, side))
     }
 
     fn start_selection(
@@ -284,6 +460,22 @@ impl Terminal {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus);
+        let hit = self
+            .hits
+            .iter()
+            .find(|(bounds, _)| bounds.contains(&event.position))
+            .map(|&(_, hit)| hit);
+        match hit {
+            Some(Hit::Fold(id)) => return self.toggle_block(id, cx),
+            Some(Hit::CopyOutput(id)) => return self.copy_output(id, cx),
+            Some(Hit::Reveal(id)) => {
+                if let Some(line) = self.blocks.get(id).map(|block| block.prompt) {
+                    self.reveal(line, cx);
+                }
+                return;
+            }
+            None => {}
+        }
         let Some((point, side)) = self.pointer_cell(event.position) else {
             return;
         };
@@ -310,9 +502,9 @@ impl Terminal {
         // Dragging past an edge scrolls through the history.
         if let Some(bounds) = self.bounds {
             if event.position.y < bounds.top() {
-                self.term.scroll_display(Scroll::Delta(1));
+                self.scroll(1);
             } else if event.position.y > bounds.bottom() {
-                self.term.scroll_display(Scroll::Delta(-1));
+                self.scroll(-1);
             }
         }
         if let Some((point, side)) = self.pointer_cell(event.position)
@@ -492,13 +684,15 @@ impl Render for Terminal {
                 cx.listener(|this, _: &ReverseTab, _, cx| this.input(b"\x1b[Z".to_vec(), cx)),
             )
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.input(vec![0x1b], cx)))
+            .on_action(cx.listener(|this, _: &PreviousCommand, _, cx| this.jump(false, cx)))
+            .on_action(cx.listener(|this, _: &NextCommand, _, cx| this.jump(true, cx)))
             .on_scroll_wheel(
                 cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
                     this.scroll_remainder +=
                         f32::from(event.delta.pixel_delta(px(line_height)).y) / line_height;
                     let lines = this.scroll_remainder.trunc() as i32;
                     this.scroll_remainder -= lines as f32;
-                    this.term.scroll_display(Scroll::Delta(lines));
+                    this.scroll(lines);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -541,6 +735,61 @@ struct TerminalPaint {
     gutter: Option<Gutter>,
     /// Top and height of the position in the history, as shares of the height.
     thumb: Option<(f32, f32)>,
+    decor: Decor,
+}
+
+/// What marks the blocks apart. Rows are the ones drawn, not grid lines.
+#[derive(Default)]
+struct Decor {
+    /// Behind the text: the rows where commands are typed.
+    tints: Vec<(usize, u32)>,
+    /// A rule above the first row of a block.
+    rules: Vec<usize>,
+    /// The edge beside every row of a block, colored by how it ended.
+    edges: Vec<(usize, u32)>,
+    /// The command repeated on the top row once its own has scrolled away.
+    pinned: Option<(ShapedLine, u32)>,
+    chips: Vec<Chip>,
+}
+
+struct Chip {
+    text: ShapedLine,
+    bounds: Bounds<Pixels>,
+    border: u32,
+}
+
+/// Where a block's chips go and what they may cover.
+struct ChipRow {
+    top: Pixels,
+    left: Pixels,
+    right: Pixels,
+}
+
+fn elapsed(took: Duration) -> String {
+    let seconds = took.as_secs();
+    match seconds {
+        0..60 => format!("{:.1} s", took.as_secs_f32()).replace('.', ","),
+        60..3600 => format!("{} min {} s", seconds / 60, seconds % 60),
+        _ => format!("{} h {} min", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
+/// Text in a single color, for what Keyward draws itself.
+fn label(
+    text: String,
+    color: u32,
+    size: Pixels,
+    base: &TextRun,
+    window: &mut Window,
+) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        color: rgb(color).into(),
+        ..base.clone()
+    };
+    window
+        .text_system()
+        .shape_line(text.into(), size, &[run], None)
 }
 
 /// The margin with line numbers.
@@ -557,22 +806,205 @@ struct GutterLabel {
 }
 
 impl TerminalElement {
+    /// The chips of a block, right to left. Those that do not fit are left out,
+    /// except how the command is doing.
+    fn chips(
+        terminal: &Terminal,
+        block: &Block,
+        row: ChipRow,
+        base: &TextRun,
+        window: &mut Window,
+        chips: &mut Vec<Chip>,
+        hits: &mut Vec<(Bounds<Pixels>, Hit)>,
+    ) {
+        let theme = terminal.appearance.theme;
+        let length = terminal
+            .blocks
+            .length(block, &terminal.term, &terminal.lines);
+        let (red, green, blue) = (theme.ansi[1], theme.ansi[2], theme.ansi[4]);
+        let status = if block.running() {
+            (format!("● {}", elapsed(block.took())), blue, blue)
+        } else if block.failed() {
+            let code = block.exit.unwrap_or_default();
+            (format!("✕ código {code}"), red, red)
+        } else if block.exit.is_some() {
+            ("✓".into(), green, theme.rule)
+        } else {
+            ("sin código".into(), theme.muted, theme.rule)
+        };
+        let plain = |text: String| (text, theme.muted, theme.rule);
+        // Listed by importance; each keeps its place from the right.
+        let mut offered = vec![(2, status, Hit::Fold(block.id))];
+        if length > 0 {
+            let arrow = if block.folded { "▸" } else { "▾" };
+            let unit = if length == 1 { "línea" } else { "líneas" };
+            offered.push((
+                0,
+                plain(format!("{arrow} {length} {unit}")),
+                Hit::Fold(block.id),
+            ));
+        }
+        if !block.running() {
+            offered.push((1, plain(elapsed(block.took())), Hit::Fold(block.id)));
+        }
+        if length > 0 {
+            let copy = if terminal.copied == Some(block.id) {
+                "Copiado"
+            } else {
+                "Copiar"
+            };
+            offered.push((3, plain(copy.into()), Hit::CopyOutput(block.id)));
+        }
+        let size = px(f32::from(terminal.appearance.font_size) - 2.);
+        let height = px(terminal.appearance.line_height() - 3.);
+        let mut free = row.right - row.left;
+        let mut fitting = Vec::new();
+        for (index, (place, (text, color, border), hit)) in offered.into_iter().enumerate() {
+            let text = label(text, color, size, base, window);
+            let width = text.width + px(12.);
+            if index > 0 && width + px(4.) > free {
+                continue;
+            }
+            free -= width + px(4.);
+            fitting.push((place, text, width, border, hit));
+        }
+        fitting.sort_by_key(|chip| std::cmp::Reverse(chip.0));
+        let mut right = row.right;
+        for (_, text, width, border, hit) in fitting {
+            let bounds = Bounds::new(
+                point(right - width, row.top + px(1.5)),
+                gpui::size(width, height),
+            );
+            right -= width + px(4.);
+            hits.push((bounds, hit));
+            chips.push(Chip {
+                text,
+                bounds,
+                border,
+            });
+        }
+    }
+
+    /// Marks out the blocks among the rows to draw.
+    fn decor(
+        terminal: &Terminal,
+        rows: &[Row],
+        bounds: Bounds<Pixels>,
+        grid: Bounds<Pixels>,
+        cell_width: Pixels,
+        base: &TextRun,
+        window: &mut Window,
+    ) -> (Decor, Vec<(Bounds<Pixels>, Hit)>) {
+        let mut decor = Decor::default();
+        let mut hits = Vec::new();
+        if !terminal.grouped() {
+            return (decor, hits);
+        }
+        let (term, theme) = (&terminal.term, terminal.appearance.theme);
+        let height = terminal.appearance.line_height();
+        let right = bounds.right() - px(14.);
+        for (index, row) in rows.iter().enumerate() {
+            let Some(block) = terminal.blocks.at(row.number) else {
+                continue;
+            };
+            let top = grid.origin.y + px(height * index as f32);
+            let starts = row.line == term.topmost_line() || !wraps(term, row.line - 1);
+            let edge = if block.failed() {
+                theme.ansi[1]
+            } else if block.running() {
+                theme.ansi[4]
+            } else {
+                theme.rule
+            };
+            decor.edges.push((index, edge));
+            if starts && row.number == block.prompt && index > 0 {
+                decor.rules.push(index);
+            }
+            if row.number < block.output {
+                let tint = if block.failed() {
+                    (theme.ansi[1] << 8) | 0x2c
+                } else {
+                    (theme.panel << 8) | 0xff
+                };
+                decor.tints.push((index, tint));
+            }
+            let pinned = index == 0 && row.number >= block.output;
+            if pinned {
+                let size = px(f32::from(terminal.appearance.font_size));
+                // One row only, and short enough to leave room for the chips.
+                let room = ((grid.size.width / cell_width) as usize).saturating_sub(34);
+                let first = block.command.lines().next().unwrap_or_default();
+                let mut command: String = first.chars().take(room).collect();
+                if command.len() < block.command.len() {
+                    command.push('…');
+                }
+                let end = grid.origin.x + cell_width * (command.chars().count() + 3) as f32;
+                let text = label(format!("❯ {command}"), theme.foreground, size, base, window);
+                decor.pinned = Some((text, edge));
+                let place = ChipRow {
+                    top,
+                    left: end,
+                    right,
+                };
+                Self::chips(
+                    terminal,
+                    block,
+                    place,
+                    base,
+                    window,
+                    &mut decor.chips,
+                    &mut hits,
+                );
+                // After the chips, which are found first.
+                hits.push((
+                    Bounds::new(
+                        point(bounds.origin.x, top),
+                        gpui::size(bounds.size.width, px(height)),
+                    ),
+                    Hit::Reveal(block.id),
+                ));
+            } else if starts && row.number == block.command_line {
+                let used = (0..term.columns())
+                    .rev()
+                    .find(|&x| term.grid()[row.line][Column(x)].c != ' ')
+                    .map_or(0, |x| x + 1);
+                let place = ChipRow {
+                    top,
+                    left: grid.origin.x + cell_width * (used + 2) as f32,
+                    right,
+                };
+                Self::chips(
+                    terminal,
+                    block,
+                    place,
+                    base,
+                    window,
+                    &mut decor.chips,
+                    &mut hits,
+                );
+            }
+        }
+        (decor, hits)
+    }
+
     /// The numbers beside the visible rows. Empty while a full screen program
     /// runs, so the margin does not resize it.
-    fn gutter(terminal: &Terminal, width: Pixels, normal: &TextRun, window: &mut Window) -> Gutter {
+    fn gutter(
+        terminal: &Terminal,
+        rows: &[Row],
+        width: Pixels,
+        normal: &TextRun,
+        window: &mut Window,
+    ) -> Gutter {
         let term = &terminal.term;
         let theme = terminal.appearance.theme;
         let mut labels = Vec::new();
         if !term.mode().contains(TermMode::ALT_SCREEN) {
-            let offset = term.grid().display_offset() as i32;
             let cursor = term.grid().cursor.point.line;
             let current = terminal.lines.number(term, cursor);
             let selected = term.selection.as_ref().and_then(|s| s.to_range(term));
-            let numbers = terminal
-                .lines
-                .labels(term, Line(-offset), terminal.size.rows);
-            for (row, number) in numbers.into_iter().enumerate() {
-                let line = Line(row as i32 - offset);
+            for (row, &Row { line, number }) in rows.iter().enumerate() {
+                let number = terminal.lines.label(term, line, number);
                 let at_cursor = line == cursor;
                 let in_selection = selected
                     .is_some_and(|range| (range.start.line..=range.end.line).contains(&line));
@@ -699,8 +1131,14 @@ impl Element for TerminalElement {
             }
         });
         let terminal = self.terminal.read(cx);
-        let gutter =
-            (gutter_width > px(0.)).then(|| Self::gutter(terminal, gutter_width, &normal, window));
+        let grouped = terminal.grouped();
+        let shown = blocks::view(&terminal.term, &terminal.lines, |n| {
+            grouped && terminal.blocks.hidden(n)
+        });
+        let gutter = (gutter_width > px(0.))
+            .then(|| Self::gutter(terminal, &shown, gutter_width, &normal, window));
+        let (decor, hits) =
+            Self::decor(terminal, &shown, bounds, grid, cell_width, &normal, window);
         let history = terminal.term.grid().history_size();
         let thumb = (history > 0).then(|| {
             let total = (history + rows) as f32;
@@ -709,15 +1147,13 @@ impl Element for TerminalElement {
         });
         let terminal = self.terminal.read(cx);
         let content = terminal.term.renderable_content();
-        let cursor = if content.mode.contains(TermMode::SHOW_CURSOR) && content.display_offset == 0
-        {
-            Some((
-                content.cursor.point.column.0,
-                content.cursor.point.line.0.max(0) as usize,
-            ))
-        } else {
-            None
-        };
+        let cursor = (content.mode.contains(TermMode::SHOW_CURSOR) && content.display_offset == 0)
+            .then(|| {
+                let at = content.cursor.point;
+                let row = shown.iter().position(|row| row.line == at.line)?;
+                Some((at.column.0, row))
+            })
+            .flatten();
         let mut runs = Vec::new();
         let mut text = String::new();
         let mut start = (0, 0);
@@ -763,12 +1199,12 @@ impl Element for TerminalElement {
                 });
             };
         let selection = content.selection;
-        for indexed in content.display_iter {
-            let row = indexed.point.line.0 + content.display_offset as i32;
-            if row < 0 || row >= rows as i32 {
-                continue;
-            }
-            let cell = indexed.cell;
+        let cells_in_view = shown.iter().enumerate().flat_map(|(row, shown)| {
+            (0..terminal.term.columns())
+                .map(move |column| (row, GridPoint::new(shown.line, Column(column))))
+        });
+        for (row, position) in cells_in_view {
+            let cell = &terminal.term.grid()[position.line][position.column];
             if cell
                 .flags
                 .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
@@ -783,19 +1219,17 @@ impl Element for TerminalElement {
             if cell.flags.contains(Flags::HIDDEN) {
                 fg = bg;
             }
-            if selection.is_some_and(|selection| selection.contains(indexed.point)) {
+            if selection.is_some_and(|selection| selection.contains(position)) {
                 bg = theme.selection;
             }
             let next = (fg, bg, cell.flags);
-            let column = indexed.point.column.0;
-            if !text.is_empty()
-                && (start.1 != row as usize || next != attrs || start.0 + cells != column)
-            {
+            let column = position.column.0;
+            if !text.is_empty() && (start.1 != row || next != attrs || start.0 + cells != column) {
                 flush(&mut text, start, cells, attrs);
                 cells = 0;
             }
             if text.is_empty() {
-                start = (column, row as usize);
+                start = (column, row);
                 attrs = next;
             }
             text.push(cell.c);
@@ -809,7 +1243,12 @@ impl Element for TerminalElement {
             };
         }
         flush(&mut text, start, cells, attrs);
+        self.terminal.update(cx, |terminal, _| {
+            terminal.rows = shown;
+            terminal.hits = hits;
+        });
         TerminalPaint {
+            decor,
             runs,
             cursor,
             cell_width,
@@ -895,22 +1334,89 @@ impl Element for TerminalElement {
                     .corner_radii(px(2.)),
                 );
             }
+            let margin = state.gutter.as_ref().map_or(px(0.), |gutter| gutter.width);
+            let band = |row: usize| {
+                Bounds::new(
+                    point(
+                        bounds.origin.x + margin,
+                        grid.origin.y + px(height * row as f32),
+                    ),
+                    size(bounds.size.width - margin, px(height)),
+                )
+            };
+            let decor = &state.decor;
+            for &(row, tint) in &decor.tints {
+                window.paint_quad(fill(band(row), rgba(tint)));
+            }
             for run in &state.runs {
                 let origin = grid.origin
                     + point(
                         state.cell_width * run.column as f32,
                         px(height * run.row as f32),
                     );
-                window.paint_quad(fill(
-                    Bounds::new(
-                        origin,
-                        size(state.cell_width * run.cells as f32, px(height)),
-                    ),
-                    rgb(run.background),
-                ));
+                // The default background is already there, perhaps tinted.
+                if run.background != theme.background {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            origin,
+                            size(state.cell_width * run.cells as f32, px(height)),
+                        ),
+                        rgb(run.background),
+                    ));
+                }
                 let _ = run.line.paint(origin, px(height), window, cx);
             }
-            if let Some((col, row)) = state.cursor {
+            for &row in &decor.rules {
+                let band = band(row);
+                window.paint_quad(fill(
+                    Bounds::new(band.origin, size(band.size.width, px(1.))),
+                    rgb(theme.rule),
+                ));
+            }
+            if let Some((command, _)) = &decor.pinned {
+                let band = band(0);
+                // Covers the padding above too, so no output peeks over it.
+                let cover = Bounds::new(
+                    point(band.origin.x, bounds.origin.y),
+                    size(band.size.width, band.bottom() - bounds.origin.y),
+                );
+                window.paint_quad(fill(cover, rgb(theme.panel)));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(cover.origin.x, cover.bottom()),
+                        size(cover.size.width, px(1.)),
+                    ),
+                    rgb(theme.rule),
+                ));
+                let _ = command.paint(grid.origin, px(height), window, cx);
+            }
+            let edges = decor.pinned.iter().map(|&(_, edge)| (0, edge));
+            for (row, edge) in decor.edges.iter().copied().chain(edges) {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.origin.x + margin + px(3.), band(row).origin.y),
+                        size(px(3.), px(height)),
+                    ),
+                    rgb(edge),
+                ));
+            }
+            for chip in &decor.chips {
+                window.paint_quad(
+                    fill(chip.bounds, rgb(theme.panel))
+                        .corner_radii(px(4.))
+                        .border_widths(px(1.))
+                        .border_color(rgb(chip.border)),
+                );
+                let _ = chip.text.paint(
+                    chip.bounds.origin + point(px(6.), px(0.)),
+                    chip.bounds.size.height,
+                    window,
+                    cx,
+                );
+            }
+            // The pinned command covers whatever was on the top row.
+            let covered = decor.pinned.is_some() && state.cursor.is_some_and(|(_, row)| row == 0);
+            if let Some((col, row)) = state.cursor.filter(|_| !covered) {
                 let origin =
                     grid.origin + point(state.cell_width * col as f32, px(height * row as f32));
                 window.paint_quad(fill(

@@ -29,6 +29,8 @@ pub(crate) struct LineCounter {
     dropped: usize,
     /// The scroll position to restore once the primary screen returns.
     parked: Option<usize>,
+    /// Changes whenever the numbering starts again.
+    epoch: u64,
 }
 
 impl LineCounter {
@@ -38,12 +40,23 @@ impl LineCounter {
             history,
             dropped: 0,
             parked: None,
+            epoch: 0,
         }
     }
 
     /// Starts again from one, for when the history is cleared.
     pub(crate) fn reset(&mut self) {
         self.dropped = 0;
+        self.epoch += 1;
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The number of the oldest line still held.
+    pub(crate) fn first(&self) -> usize {
+        self.dropped + 1
     }
 
     /// Feeds output to the terminal, keeping track of what it forgets.
@@ -95,7 +108,7 @@ impl LineCounter {
         let moved = term.grid().display_offset();
         // Only clearing the history or resetting the terminal sends it back.
         if moved == 0 {
-            self.dropped = 0;
+            self.reset();
             return;
         }
         let scrolled = moved - 1;
@@ -125,22 +138,28 @@ impl LineCounter {
         self.dropped + 1 + ended
     }
 
-    /// The number to show beside each of `rows` grid rows starting at `first`:
-    /// none for the continuation of a wrapped line or below the last output.
-    pub(crate) fn labels<T>(&self, term: &Term<T>, first: Line, rows: usize) -> Vec<Option<usize>> {
+    /// The first row of the logical line with this number.
+    pub(crate) fn row_of<T>(&self, term: &Term<T>, number: usize) -> Option<Line> {
         let top = term.topmost_line();
-        let last = last_used(term);
-        let mut number = self.number(term, first);
-        (0..rows)
-            .map(|row| {
-                let line = first + row;
-                let continues = line > top && wraps(term, line - 1);
-                if row > 0 && !continues {
-                    number += 1;
-                }
-                (line <= last && !continues).then_some(number)
-            })
-            .collect()
+        let mut next = self.first();
+        for row in top.0..=term.bottommost_line().0 {
+            let line = Line(row);
+            let starts = line == top || !wraps(term, line - 1);
+            if starts && next >= number {
+                return Some(line);
+            }
+            if !wraps(term, line) {
+                next += 1;
+            }
+        }
+        None
+    }
+
+    /// The number to show beside a row of the line `number`: none for the
+    /// continuation of a wrapped line or below the last output.
+    pub(crate) fn label<T>(&self, term: &Term<T>, line: Line, number: usize) -> Option<usize> {
+        let continues = line > term.topmost_line() && wraps(term, line - 1);
+        (line <= last_used(term) && !continues).then_some(number)
     }
 
     pub(crate) fn position<T>(&self, term: &Term<T>) -> Position {
@@ -227,7 +246,13 @@ mod tests {
 
         fn visible(&self) -> Vec<Option<usize>> {
             let first = Line(-(self.term.grid().display_offset() as i32));
-            self.counter.labels(&self.term, first, 3)
+            (0..3)
+                .map(|row| {
+                    let line = first + row as usize;
+                    let number = self.counter.number(&self.term, line);
+                    self.counter.label(&self.term, line, number)
+                })
+                .collect()
         }
     }
 
