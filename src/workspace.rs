@@ -228,11 +228,8 @@ impl Workspace {
     }
 
     pub(crate) fn bind_keys(cx: &mut App) {
-        crate::text_field::bind_keys(cx);
-        crate::motion::bind_keys(cx);
-        crate::terminal::bind_keys(cx);
-        crate::context_menu::bind_keys(cx);
-        WindowChrome::bind_keys(cx);
+        // First: a binding without context ties with the focused one, and the last
+        // one wins. The terminal needs Tab and Escape for itself.
         cx.bind_keys([
             // Global, so away from the Ctrl combinations a terminal needs.
             KeyBinding::new(keys("cmd-n", "ctrl-shift-n"), NewHost, None),
@@ -243,6 +240,11 @@ impl Workspace {
             KeyBinding::new("shift-tab", PreviousField, None),
             KeyBinding::new(keys("cmd-q", "ctrl-shift-q"), Quit, None),
         ]);
+        crate::text_field::bind_keys(cx);
+        crate::motion::bind_keys(cx);
+        crate::terminal::bind_keys(cx);
+        crate::context_menu::bind_keys(cx);
+        WindowChrome::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &NewHost, cx| {
             if let Some(window) = cx
