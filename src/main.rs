@@ -23,6 +23,7 @@ mod session_ui;
 mod setup;
 mod setup_ui;
 mod ssh;
+mod suggest;
 mod system;
 mod terminal;
 mod terminal_theme;

@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use crate::{
     host_trust::{Conflict, Trust, TrustStore},
     monitor::{self, Metrics},
-    prompt, system,
+    prompt, suggest, system,
     vault::Vault,
 };
 
@@ -31,6 +31,8 @@ pub(crate) const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
 const QUEUE_SIZE: usize = 64;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const PROBE_LIMIT: usize = 16 * 1024;
+/// Room for every command name on a server; not user-configurable.
+const COMMANDS_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) enum Auth {
@@ -84,6 +86,8 @@ pub(crate) enum Event {
     Passphrase(oneshot::Sender<Option<Zeroizing<String>>>),
     Connected,
     System(&'static str),
+    /// Names a shell can run, for command suggestions.
+    Commands(Vec<String>),
     /// A reading of the server, or why there is none.
     Metrics(Result<Box<Metrics>, String>),
     Data(Vec<u8>),
@@ -610,6 +614,7 @@ async fn run(
     events: &mpsc::Sender<Event>,
 ) -> Result<(), Failure> {
     let mut detecting = target.detect_system;
+    let command_marks = target.command_marks;
     let setup = setup(target, trust, events);
     tokio::pin!(setup);
     let mut pending = std::collections::VecDeque::new();
@@ -631,6 +636,9 @@ async fn run(
     // Polled beside the shell so a slow server never delays the terminal.
     let probe = connection.exec(system::PROBE, PROBE_LIMIT);
     tokio::pin!(probe);
+    let suggestions = connection.exec(suggest::LIST, COMMANDS_LIMIT);
+    tokio::pin!(suggestions);
+    let mut suggesting = command_marks;
     let (reporting, wanted) = watch::channel(false);
     let readings = monitor::follow(&connection, wanted, events.clone());
     tokio::pin!(readings);
@@ -657,6 +665,13 @@ async fn run(
                     detecting = false;
                     if let Some(system) = output.ok().and_then(|output| system::identify(&output)) {
                         let _ = timeout(IO_TIMEOUT, events.send(Event::System(system))).await;
+                    }
+                    continue;
+                },
+                output = &mut suggestions, if suggesting => {
+                    suggesting = false;
+                    if let Ok(output) = output {
+                        let _ = timeout(IO_TIMEOUT, events.send(Event::Commands(suggest::parse(&output)))).await;
                     }
                     continue;
                 },
@@ -705,6 +720,7 @@ mod tests {
         directory: PathBuf,
         port: u16,
         auth_calls: Arc<AtomicUsize>,
+        list_calls: Arc<AtomicUsize>,
         sizes: mpsc::Receiver<(u32, u32)>,
         server: tokio::task::JoinHandle<()>,
     }
@@ -728,9 +744,11 @@ mod tests {
                 .unwrap();
             let port = listener.local_addr().unwrap().port();
             let auth_calls = Arc::new(AtomicUsize::new(0));
+            let list_calls = Arc::new(AtomicUsize::new(0));
             let (sizes_tx, sizes) = mpsc::channel(4);
             let handler = Echo {
                 auth_calls: auth_calls.clone(),
+                list_calls: list_calls.clone(),
                 sizes: sizes_tx,
                 reject_pty,
             };
@@ -750,6 +768,7 @@ mod tests {
                 directory,
                 port,
                 auth_calls,
+                list_calls,
                 sizes,
                 server,
             }
@@ -787,6 +806,7 @@ mod tests {
     }
     struct Echo {
         auth_calls: Arc<AtomicUsize>,
+        list_calls: Arc<AtomicUsize>,
         sizes: mpsc::Sender<(u32, u32)>,
         reject_pty: bool,
     }
@@ -863,6 +883,15 @@ mod tests {
                 session.data(channel, b"listo".to_vec())?;
                 return Ok(());
             }
+            if command == suggest::LIST.as_bytes() {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                session.channel_success(channel)?;
+                session.data(channel, b"ls\ngrep\nls\nnot a command\n".to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
             let output: &[u8] = if command == system::PROBE.as_bytes() {
                 b"Linux\nID=debian\n"
             } else {
@@ -936,6 +965,39 @@ mod tests {
             assert!(matches!(event(&mut session).await, Event::Connected));
             assert!(matches!(event(&mut session).await, Event::Data(data) if data == b"listo"));
         }
+    }
+
+    #[tokio::test]
+    async fn command_marks_loads_suggestions_once_only_when_marked() {
+        let fixture = Fixture::new(false).await;
+        fixture.remember_server();
+        let target = Target {
+            command_marks: true,
+            ..fixture.target(password())
+        };
+        let mut session = start(target, fixture.trust()).unwrap();
+        let mut commands = None;
+        while commands.is_none() {
+            match event(&mut session).await {
+                Event::Commands(names) => commands = Some(names),
+                Event::Ended(result) => panic!("session ended: {result:?}"),
+                _ => {}
+            }
+        }
+        assert_eq!(commands.unwrap(), ["grep", "ls"]);
+        assert_eq!(fixture.list_calls.load(Ordering::SeqCst), 1);
+        session.commands.send(Command::Close).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_marks_disabled_does_not_load_suggestions() {
+        let fixture = Fixture::new(false).await;
+        fixture.remember_server();
+        let mut session = fixture.start(password());
+        while !matches!(event(&mut session).await, Event::Connected) {}
+        session.commands.send(Command::Close).await.unwrap();
+        while !matches!(event(&mut session).await, Event::Ended(_)) {}
+        assert_eq!(fixture.list_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

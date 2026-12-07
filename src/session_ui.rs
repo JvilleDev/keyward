@@ -744,6 +744,12 @@ impl Workspace {
                     self.focus_terminal_on_next_frame(id, window, cx);
                 }
             }
+            Event::Commands(commands) => {
+                tab.terminal.update(cx, |terminal, cx| {
+                    terminal.set_command_suggestions(commands, cx)
+                });
+                return;
+            }
             Event::Metrics(reading) => tab.vitals.read(reading),
             Event::System(system) => {
                 let host = tab.host.clone();

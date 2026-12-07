@@ -251,6 +251,39 @@ impl Blocks {
         }
     }
 
+    /// Whether a command is being typed at a marked shell prompt.
+    pub(crate) fn input(&self) -> Option<(usize, usize)> {
+        self.input
+    }
+
+    /// The text typed since `Mark::Input`, up to the cursor, across wrapped rows.
+    pub(crate) fn currently_typed<T>(&self, term: &Term<T>, lines: &LineCounter) -> Option<String> {
+        let (from_line, from_column) = self.input?;
+        let cursor = lines.position(term);
+        let to_line = cursor.line;
+        let to_column = cursor.column - 1;
+        if to_line < from_line {
+            return None;
+        }
+        let mut out = String::new();
+        for number in from_line..=to_line {
+            let start = if number == from_line { from_column } else { 0 };
+            let end = if number == to_line {
+                to_column
+            } else {
+                usize::MAX
+            };
+            if number == from_line && start > end {
+                return Some(out);
+            }
+            read_logical_line(term, lines, number, start, end, &mut out);
+            if number != to_line {
+                out.push('\n');
+            }
+        }
+        Some(out)
+    }
+
     pub(crate) fn list(&self) -> &[Block] {
         &self.list
     }
@@ -317,6 +350,51 @@ impl Blocks {
         let block = self.get(id)?;
         let end = block.output + self.length(block, term, lines);
         Some(text(term, lines, block.output.max(lines.first()), 0, end))
+    }
+}
+
+/// Appends logical line `number`'s cells from `start` to `end`, skipping wide
+/// spacers; `end` is exclusive in logical columns.
+fn read_logical_line<T>(
+    term: &Term<T>,
+    lines: &LineCounter,
+    number: usize,
+    start: usize,
+    end: usize,
+    out: &mut String,
+) {
+    let Some(first) = lines.row_of(term, number) else {
+        return;
+    };
+    if start >= end {
+        return;
+    }
+    let width = term.columns();
+    let mut row = first;
+    let mut column_in_line = 0;
+    while row <= term.bottommost_line() {
+        if column_in_line >= end {
+            break;
+        }
+        for column in 0..width {
+            if column_in_line >= end {
+                break;
+            }
+            let cell = &term.grid()[row][Column(column)];
+            if column_in_line >= start
+                && !cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                out.push(cell.c);
+                out.extend(cell.zerowidth().into_iter().flatten());
+            }
+            column_in_line += 1;
+        }
+        if !wraps(term, row) {
+            break;
+        }
+        row += 1;
     }
 }
 
@@ -610,6 +688,48 @@ mod tests {
         let blocks = &fixture.blocks;
         scroll(&mut fixture.term, &fixture.lines, -1, |n| blocks.hidden(n));
         assert_eq!(fixture.shown(), ["b", "c", "$ largo", "$"]);
+    }
+
+    #[test]
+    fn reconstructs_the_text_typed_at_a_marked_prompt_across_wraps() {
+        let mut fixture = Fixture::new();
+        fixture.feed("\x1b]133;A\x07$ \x1b]133;B\x07ls | gr");
+        assert_eq!(
+            fixture
+                .blocks
+                .currently_typed(&fixture.term, &fixture.lines)
+                .as_deref(),
+            Some("ls | gr")
+        );
+        assert_eq!(
+            fixture
+                .blocks
+                .currently_typed(&fixture.term, &fixture.lines)
+                .and_then(|typed| crate::suggest::word(&typed).map(str::to_owned)),
+            Some("gr".into())
+        );
+
+        let mut wrapped = Fixture::new();
+        let command = "grep -n keyward src/terminal.rs";
+        wrapped.feed(&format!("\x1b]133;A\x07$ \x1b]133;B\x07{command}"));
+        let reconstructed = wrapped
+            .blocks
+            .currently_typed(&wrapped.term, &wrapped.lines)
+            .unwrap();
+        assert_eq!(reconstructed, command);
+    }
+
+    #[test]
+    fn reconstructs_wide_chars_without_spacers() {
+        let mut fixture = Fixture::new();
+        fixture.feed("\x1b]133;A\x07$ \x1b]133;B\x07a世x");
+        assert_eq!(
+            fixture
+                .blocks
+                .currently_typed(&fixture.term, &fixture.lines)
+                .as_deref(),
+            Some("a世x")
+        );
     }
 
     #[test]

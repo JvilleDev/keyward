@@ -9,6 +9,7 @@ use crate::{
     blocks::{self, Block, Blocks, Row},
     line_count::{HISTORY, LineCounter, Position, wraps},
     ssh::{Command, INITIAL_COLS, INITIAL_ROWS},
+    suggest,
     terminal_theme::{Appearance, Grouping, Numbers, Theme},
     widgets::{MONO, keys},
 };
@@ -170,11 +171,39 @@ pub(crate) struct Terminal {
     /// Line breaks received, to tell how fast output arrives.
     received: u64,
     blocks: Blocks,
+    /// Command names on the server, offered while one is typed.
+    suggestions: Vec<String>,
+    suggestion_selected: usize,
+    suggestions_closed: bool,
     /// The rows last drawn and what could be clicked on them.
     rows: Vec<Row>,
     hits: Vec<(Bounds<Pixels>, Hit)>,
     /// The block whose output was just copied.
     copied: Option<u64>,
+}
+
+/// Saturating movement in a list; `len` is nonzero.
+fn moved_suggestion(selected: usize, len: usize, down: bool) -> usize {
+    let last = len - 1;
+    if down {
+        (selected + 1).min(last)
+    } else {
+        selected.saturating_sub(1)
+    }
+    .min(last)
+}
+
+/// What accepting `chosen` types after `word` is already in the shell.
+fn accept_remainder<'a>(chosen: &'a str, word: &str) -> &'a str {
+    chosen.strip_prefix(word).unwrap_or(chosen)
+}
+
+/// Command names matching the word at a command position, and no other text.
+fn matching_commands<'a>(names: &'a [String], word: Option<&str>) -> Vec<&'a str> {
+    let Some(word) = word else {
+        return Vec::new();
+    };
+    suggest::matches(names, word)
 }
 
 /// The cell under a pointer position, clamped to the viewport.
@@ -245,6 +274,9 @@ impl Terminal {
             lines: LineCounter::new(HISTORY),
             received: 0,
             blocks: Blocks::default(),
+            suggestions: Vec::new(),
+            suggestion_selected: 0,
+            suggestions_closed: false,
             rows: Vec::new(),
             hits: Vec::new(),
             copied: None,
@@ -256,6 +288,92 @@ impl Terminal {
         self.appearance.grouping == Grouping::On
             && !self.term.mode().contains(TermMode::ALT_SCREEN)
             && !self.blocks.list().is_empty()
+    }
+
+    /// Loads the command names offered at shell command positions.
+    pub(crate) fn set_command_suggestions(
+        &mut self,
+        commands: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.suggestions = commands;
+        self.suggestion_selected = 0;
+        self.suggestions_closed = false;
+        cx.notify();
+    }
+
+    /// The command name being written at the cursor, if one is.
+    fn currently_typed_word(&self) -> Option<String> {
+        let typed = self.blocks.currently_typed(&self.term, &self.lines)?;
+        suggest::word(&typed).map(str::to_owned)
+    }
+
+    /// Matches for the command name at the cursor; no other kind of matching.
+    fn suggestion_matches(&self) -> Vec<&str> {
+        matching_commands(&self.suggestions, self.currently_typed_word().as_deref())
+    }
+
+    /// A marked shell at a command name, on the live screen, not in history.
+    fn suggestion_marked(&self) -> bool {
+        self.appearance.grouping == Grouping::On
+            && !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && self.term.grid().display_offset() == 0
+            && self.blocks.input().is_some()
+            && !self.blocks.list().last().is_some_and(Block::running)
+    }
+
+    fn suggestions_visible(&self) -> bool {
+        !self.suggestions_closed
+            && self.suggestion_marked()
+            && !self.suggestion_matches().is_empty()
+    }
+
+    fn reset_suggestions(&mut self) {
+        self.suggestions_closed = false;
+        self.suggestion_selected = 0;
+    }
+
+    /// Moves among the offered matches; `false` when no list is shown.
+    fn move_suggestion(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        if !self.suggestions_visible() {
+            return false;
+        }
+        let len = self.suggestion_matches().len();
+        self.suggestion_selected = moved_suggestion(self.suggestion_selected, len, down);
+        cx.notify();
+        true
+    }
+
+    /// Types what completes the selected match; nothing is sent if none is shown.
+    fn accept_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.suggestions_visible() {
+            return false;
+        }
+        let Some(word) = self.currently_typed_word() else {
+            return false;
+        };
+        let found = suggest::matches(&self.suggestions, &word);
+        let chosen = found.get(self.suggestion_selected).copied();
+        let Some(chosen) = chosen.or_else(|| found.first().copied()) else {
+            return false;
+        };
+        let remainder = accept_remainder(chosen, &word).as_bytes().to_vec();
+        self.suggestions_closed = true;
+        self.suggestion_selected = 0;
+        self.input(remainder, cx);
+        cx.notify();
+        true
+    }
+
+    /// Hides the list without touching what the shell already has.
+    fn close_suggestions(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.suggestions_visible() {
+            return false;
+        }
+        self.suggestions_closed = true;
+        self.suggestion_selected = 0;
+        cx.notify();
+        true
     }
 
     /// Whether a command in view is still running, so its time keeps changing.
@@ -399,8 +517,14 @@ impl Terminal {
 
     pub(crate) fn feed(&mut self, data: &[u8], cx: &mut Context<Self>) {
         self.received += data.iter().filter(|&&byte| byte == b'\n').count() as u64;
+        let before = self.currently_typed_word();
+        let had_input = self.blocks.input().is_some();
         self.blocks
             .feed(&mut self.parser, &mut self.term, &mut self.lines, data);
+        let after = self.currently_typed_word();
+        if before != after || (!had_input && self.blocks.input().is_some()) {
+            self.reset_suggestions();
+        }
         cx.notify();
     }
 
@@ -538,8 +662,26 @@ impl Terminal {
             } else {
                 text.replace('\n', "\r")
             };
+            self.reset_suggestions();
             self.input(text.into_bytes(), cx);
+            cx.notify();
         }
+    }
+
+    /// Tab completes the selected command name, or passes a plain tab through.
+    fn tab_key(&mut self, cx: &mut Context<Self>) {
+        if !self.accept_suggestion(cx) {
+            self.input(vec![b'\t'], cx);
+        }
+        cx.stop_propagation();
+    }
+
+    /// Escape closes only the list when it is shown.
+    fn escape_key(&mut self, cx: &mut Context<Self>) {
+        if !self.close_suggestions(cx) {
+            self.input(vec![0x1b], cx);
+        }
+        cx.stop_propagation();
     }
 
     fn key_down(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -549,14 +691,47 @@ impl Terminal {
         }
         let app = self.term.mode().contains(TermMode::APP_CURSOR);
         let prefix = if app { "\x1bO" } else { "\x1b[" };
-        let sequence = match key.key.as_str() {
+        let name = key.key.as_str();
+        let plain = !key.modifiers.modified();
+        if name == "up" {
+            if !(plain && self.move_suggestion(false, cx)) {
+                self.input(format!("{prefix}A").into_bytes(), cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if name == "down" {
+            if !(plain && self.move_suggestion(true, cx)) {
+                self.input(format!("{prefix}B").into_bytes(), cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if name == "tab" {
+            if key.modifiers.shift {
+                self.input(b"\x1b[Z".to_vec(), cx);
+                cx.stop_propagation();
+            } else if plain {
+                self.tab_key(cx);
+            } else {
+                self.input(vec![b'\t'], cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if name == "escape" {
+            self.escape_key(cx);
+            return;
+        }
+        if name == "backspace" {
+            self.reset_suggestions();
+            self.input(vec![0x7f], cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let sequence = match name {
             "enter" | "return" => Some("\r".to_owned()),
-            "backspace" => Some("\x7f".to_owned()),
-            "tab" if key.modifiers.shift => Some("\x1b[Z".to_owned()),
-            "tab" => Some("\t".to_owned()),
-            "escape" => Some("\x1b".to_owned()),
-            "up" => Some(format!("{prefix}A")),
-            "down" => Some(format!("{prefix}B")),
             "right" => Some(format!("{prefix}C")),
             "left" => Some(format!("{prefix}D")),
             "home" => Some(format!("{prefix}H")),
@@ -629,7 +804,9 @@ impl EntityInputHandler for Terminal {
         cx: &mut Context<Self>,
     ) {
         self.marked.clear();
+        self.reset_suggestions();
         self.input(text.as_bytes().to_vec(), cx);
+        cx.notify();
     }
     fn replace_and_mark_text_in_range(
         &mut self,
@@ -640,6 +817,7 @@ impl EntityInputHandler for Terminal {
         cx: &mut Context<Self>,
     ) {
         self.marked = text.to_owned();
+        self.reset_suggestions();
         cx.notify();
     }
     fn bounds_for_range(
@@ -682,11 +860,11 @@ impl Render for Terminal {
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy_selection(cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste_clipboard(cx)))
-            .on_action(cx.listener(|this, _: &Tab, _, cx| this.input(vec![b'\t'], cx)))
+            .on_action(cx.listener(|this, _: &Tab, _, cx| this.tab_key(cx)))
             .on_action(
                 cx.listener(|this, _: &ReverseTab, _, cx| this.input(b"\x1b[Z".to_vec(), cx)),
             )
-            .on_action(cx.listener(|this, _: &Escape, _, cx| this.input(vec![0x1b], cx)))
+            .on_action(cx.listener(|this, _: &Escape, _, cx| this.escape_key(cx)))
             .on_action(cx.listener(|this, _: &PreviousCommand, _, cx| this.jump(false, cx)))
             .on_action(cx.listener(|this, _: &NextCommand, _, cx| this.jump(true, cx)))
             .on_scroll_wheel(
@@ -739,6 +917,17 @@ struct TerminalPaint {
     /// Top and height of the position in the history, as shares of the height.
     thumb: Option<(f32, f32)>,
     decor: Decor,
+    suggestions: Option<SuggestionPopup>,
+}
+
+/// Command names offered under the cursor, at most `suggest::SHOWN`.
+struct SuggestionPopup {
+    rows: Vec<ShapedLine>,
+    selected: usize,
+    bounds: Bounds<Pixels>,
+    row_height: Pixels,
+    padding_x: Pixels,
+    padding_y: Pixels,
 }
 
 /// What marks the blocks apart. Rows are the ones drawn, not grid lines.
@@ -1157,6 +1346,69 @@ impl Element for TerminalElement {
                 Some((at.column.0, row))
             })
             .flatten();
+        let suggestion_cursor = shown
+            .iter()
+            .position(|row| row.line == content.cursor.point.line)
+            .map(|row| (content.cursor.point.column.0, row));
+        let suggestions = if terminal.suggestions_visible() {
+            suggestion_cursor.and_then(|(column, row)| {
+                let found = terminal.suggestion_matches();
+                if found.is_empty() {
+                    return None;
+                }
+                let rows: Vec<ShapedLine> = found
+                    .iter()
+                    .take(suggest::SHOWN)
+                    .map(|name| {
+                        label(
+                            (*name).to_owned(),
+                            theme.foreground,
+                            font_size,
+                            &normal,
+                            window,
+                        )
+                    })
+                    .collect();
+                let padding_x = px(6.);
+                let padding_y = px(4.);
+                let padding_x_f = f32::from(padding_x);
+                let padding_y_f = f32::from(padding_y);
+                let height_f = f32::from(line_height);
+                let text_width = rows
+                    .iter()
+                    .map(|line| f32::from(line.width))
+                    .fold(0., f32::max);
+                let bounds_left = f32::from(bounds.left());
+                let bounds_right = f32::from(bounds.right());
+                let bounds_top = f32::from(bounds.top());
+                let bounds_bottom = f32::from(bounds.bottom());
+                let max_width = (bounds_right - bounds_left - 4.).max(0.);
+                let width = (text_width + padding_x_f * 2.).min(max_width);
+                let popup_height = rows.len() as f32 * height_f + padding_y_f * 2.;
+                let cursor_left = f32::from(grid.origin.x) + f32::from(cell_width) * column as f32;
+                let cursor_top = f32::from(grid.origin.y) + height_f * row as f32;
+                let left_min = bounds_left + 2.;
+                let left_max = (bounds_right - width - 2.).max(left_min);
+                let left = cursor_left.clamp(left_min, left_max);
+                let top_min = bounds_top + 2.;
+                let top_max = (bounds_bottom - popup_height - 2.).max(top_min);
+                let top = (cursor_top + height_f).clamp(top_min, top_max);
+                let selected = terminal.suggestion_selected.min(rows.len() - 1);
+                Some(SuggestionPopup {
+                    rows,
+                    selected,
+                    bounds: Bounds::new(
+                        point(px(left), px(top)),
+                        size(px(width), px(popup_height)),
+                    ),
+                    row_height: line_height,
+                    padding_x,
+                    padding_y,
+                })
+            })
+        } else {
+            None
+        };
         let mut runs = Vec::new();
         let mut text = String::new();
         let mut start = (0, 0);
@@ -1259,6 +1511,7 @@ impl Element for TerminalElement {
             grid,
             gutter,
             thumb,
+            suggestions,
         }
     }
     fn paint(
@@ -1431,6 +1684,37 @@ impl Element for TerminalElement {
                     }),
                 ));
             }
+            if let Some(popup) = &state.suggestions {
+                let bounds = popup.bounds;
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    window.paint_quad(
+                        fill(bounds, rgb(theme.panel))
+                            .border_widths(px(1.))
+                            .border_color(rgb(theme.rule)),
+                    );
+                    for (index, line) in popup.rows.iter().enumerate() {
+                        let top = bounds.top() + popup.padding_y + popup.row_height * index as f32;
+                        if index == popup.selected {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.left() + px(1.), top),
+                                    size(
+                                        px((f32::from(bounds.size.width) - 2.).max(0.)),
+                                        popup.row_height,
+                                    ),
+                                ),
+                                rgb(theme.selection),
+                            ));
+                        }
+                        let _ = line.paint(
+                            point(bounds.left() + popup.padding_x, top),
+                            popup.row_height,
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            }
         });
     }
 }
@@ -1500,5 +1784,44 @@ mod tests {
         selection.update(end, side);
         term.selection = Some(selection);
         assert_eq!(selection_text(&term).as_deref(), Some("hola"));
+    }
+
+    #[test]
+    fn suggestions_match_only_command_names_and_only_the_written_word() {
+        let names = suggest::parse("grep\ngrepfoo\ngit\nls\nlsblk\nsudo\n");
+        for (typed, expected) in [
+            ("ls", vec!["ls", "lsblk"]),
+            ("ls | gr", vec!["grep", "grepfoo"]),
+            ("sudo gr", vec!["grep", "grepfoo"]),
+            ("git st", vec![]),
+            ("g", vec![]),
+        ] {
+            let word = suggest::word(typed);
+            assert_eq!(matching_commands(&names, word), expected, "{typed}");
+        }
+        assert!(suggest::word("git st").is_none());
+        let only_grep = suggest::parse("grep\n");
+        assert!(matching_commands(&only_grep, suggest::word("grep")).is_empty());
+    }
+
+    #[test]
+    fn suggestion_selection_saturates_at_both_ends() {
+        assert_eq!(moved_suggestion(0, 3, false), 0);
+        assert_eq!(moved_suggestion(0, 3, true), 1);
+        assert_eq!(moved_suggestion(1, 3, true), 2);
+        assert_eq!(moved_suggestion(2, 3, true), 2);
+        assert_eq!(moved_suggestion(1, 3, false), 0);
+    }
+
+    #[test]
+    fn accepting_sends_only_the_remainder() {
+        let names = suggest::parse("grep\n");
+        for typed in ["ls | gr", "gr"] {
+            let word = suggest::word(typed).unwrap();
+            let found = matching_commands(&names, Some(word));
+            let chosen = found.first().copied().unwrap();
+            assert_eq!(accept_remainder(chosen, word), "ep", "{typed}");
+            assert!(!accept_remainder(chosen, word).contains(['\r', '\n', ' ']));
+        }
     }
 }
